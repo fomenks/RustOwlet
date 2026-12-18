@@ -1,0 +1,48 @@
+# systemd-юнит «Сыча» (веха M3, §12.M3.5).
+#
+# Установка (команды — в README, раздел «Дёплой через systemd»; выполняются
+# вручную, бот сам себя не ставит и sudo не дёргает):
+#   sudo cp contrib/sych-rs.service /etc/systemd/system/sych-rs.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sych-rs
+#
+# Имя юнита должно совпадать с SYCH_SYSTEMD_UNIT (по умолчанию «sych-rs») —
+# иначе /restart будет дёргать не тот сервис.
+#
+# ЗАМЕТКА ПРО ЗАПУСК. Скрипты сборки/приёмки поднимают бота как root — мы же
+# сознательно живём под обычным пользователем: база и логи тогда принадлежат
+# ему, и падение бота не даёт прав на систему. Если боту нужен привилегированный
+# порт — проксируйте его (см. §5.6 карты), права боту не нужны вовсе.
+
+[Unit]
+Description=Сыч — Telegram-бот (порт на Rust, sych-rs)
+Documentation=file:///opt/sych-rs/docs/02-arhitektura.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Пользователь-владелец каталога и базы (никто не работает под root).
+User=sych
+WorkingDirectory=/opt/sych-rs
+# Секреты и настройки — в .env того же каталога; файл не должен быть мировым.
+EnvironmentFile=/opt/sych-rs/.env
+ExecStart=/opt/sych-rs/target/release/sych-rs
+# Перезапуск после любого падения ( Сыч жил на pm2 c тем же смыслом).
+Restart=always
+RestartSec=5
+# SIGTERM — штатная остановка: конвейер дослушивается, писатель БД досушивает
+# очередь и корректно «ложится спать» (см. лог). Таймаут с запасом.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Мягкий песочник: /tmp — отдельная чистая копия, домашний каталог только на
+# чтение для бота не нужен (база лежит в WorkingDirectory).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# Логи — в journal (`journalctl -u sych-rs -f`).
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
