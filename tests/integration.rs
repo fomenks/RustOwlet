@@ -45,6 +45,10 @@ impl MockLlm {
         })
     }
 
+    fn asked_requests(&self) -> Vec<sych_rs::llm::ChatRequest> {
+        self.asked.lock().unwrap().clone()
+    }
+
     fn count_asked(&self, role: &str) -> usize {
         self.asked
             .lock()
@@ -81,11 +85,19 @@ impl Llm for MockLlm {
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
+/// Детерминированный жребий для Ctx (приёмка M3): монетка/реакции предсказуемы.
+fn seeded_rng() -> Arc<Mutex<rand::rngs::StdRng>> {
+    use rand::SeedableRng as _;
+    Arc::new(Mutex::new(rand::rngs::StdRng::seed_from_u64(0xC01B)))
+}
+
 /// Накопитель исходящих сообщений + счётчик typing-сердцебиений.
 struct MockTg {
     sent: Mutex<Vec<OutMsg>>,
     typing_calls: AtomicUsize,
     next_id: AtomicI64,
+    reactions: Mutex<Vec<(i64, i64, String)>>,
+    left: Mutex<Vec<i64>>,
 }
 
 impl MockTg {
@@ -94,6 +106,8 @@ impl MockTg {
             sent: Mutex::new(Vec::new()),
             typing_calls: AtomicUsize::new(0),
             next_id: AtomicI64::new(5000),
+            reactions: Mutex::new(Vec::new()),
+            left: Mutex::new(Vec::new()),
         })
     }
 
@@ -120,6 +134,24 @@ impl TgSender for MockTg {
         // Медиа в интеграционных тестах эмулируется на unit-уровне (media.rs);
         // здесь fetch_file не вызывается ни в одном сценарии.
         Box::pin(async { anyhow::bail!("в MockTg файлов нет") })
+    }
+
+    fn set_reaction(self: Arc<Self>, chat_id: i64, message_id: i64, emoji: String) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(async move {
+            self.reactions.lock().unwrap().push((chat_id, message_id, emoji));
+            Ok(())
+        })
+    }
+
+    fn leave_chat(self: Arc<Self>, chat_id: i64) -> BoxFuture<()> {
+        Box::pin(async move {
+            self.left.lock().unwrap().push(chat_id);
+        })
+    }
+
+    fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
+        // Security-протокол в интеграционных сценариях спит (ADMIN_USER_ID нет).
+        Box::pin(async { anyhow::bail!("в MockTg статусов нет") })
     }
 }
 
@@ -203,6 +235,12 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         search_ddg_base: "https://html.duckduckgo.com/html".into(),
         search_wiki_base: "https://ru.wikipedia.org".into(),
         reflex_every: 1,
+        systemd_unit: "sych-rs-it".into(),
+        // Файла заведомо нет — инструкции в интеграционных сценариях не участвуют.
+        instructions_path: std::env::temp_dir().join(format!(
+            "sych-it-instructions-{}.json",
+            std::process::id()
+        )),
     }
 }
 
@@ -211,6 +249,17 @@ fn db_path(tag: &str) -> PathBuf {
 }
 
 async fn mk_ctx(tag: &str, p_prob: f64, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> Arc<Ctx> {
+    mk_ctx_full(tag, p_prob, 0.0, llm, tg).await
+}
+
+/// Тот же конвейер, но с настроенной вероятностью реакции (M3, §12 приёмка).
+async fn mk_ctx_full(
+    tag: &str,
+    p_prob: f64,
+    p_react: f64,
+    llm: Arc<MockLlm>,
+    tg: Arc<MockTg>,
+) -> Arc<Ctx> {
     let path = db_path(tag);
     let _ = std::fs::remove_file(&path);
     // Замок <db>.lock от предыдущего упавшего прогона теста тоже снимаем.
@@ -220,14 +269,17 @@ async fn mk_ctx(tag: &str, p_prob: f64, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> A
     let store = Store::open(&path, chrono_tz::Europe::Moscow)
         .await
         .expect("открыть временную БД");
+    let mut cfg = test_config(path, p_prob);
+    cfg.p_react = p_react;
     Arc::new(Ctx {
-        cfg: Arc::new(test_config(path, p_prob)),
+        cfg: Arc::new(cfg),
         store,
         llm,
         tg,
         bot_user_id: BOT_ID,
         http: reqwest::Client::new(),
         answers: std::sync::atomic::AtomicU64::new(0),
+        rng: seeded_rng(),
     })
 }
 
@@ -516,6 +568,7 @@ async fn history_survives_restart_pipeline_level() {
         bot_user_id: BOT_ID,
         http: reqwest::Client::new(),
         answers: std::sync::atomic::AtomicU64::new(0),
+        rng: seeded_rng(),
     });
     pipeline::process_message(ctx2.clone(), text_msg(3, "сыч что я говорил?")).await;
     let user_prompt = llm2
@@ -536,4 +589,216 @@ async fn history_survives_restart_pipeline_level() {
     let mut lock_os = path.as_os_str().to_os_string();
     lock_os.push(".lock");
     let _ = std::fs::remove_file(PathBuf::from(&lock_os));
+}
+
+// ---------- M3: фичи, реакции, напоминания через конвейер ----------
+
+/// Реплика второго участника — для «кто из нас».
+fn msg_from(message_id: i64, id: i64, username: &str, first: &str, text: &str) -> Message {
+    msg(json!({
+        "message_id": message_id,
+        "date": Utc::now().timestamp(),
+        "chat": chat_group(),
+        "from": {"id": id, "is_bot": false, "first_name": first, "username": username},
+        "text": text,
+    }))
+}
+
+/// Ждём fire-and-forget ветку (реакция) — не sleeping-тест, а опрос с потолком.
+async fn wait_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..timeout_ms / 20 {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    cond()
+}
+
+/// §12: «сыч кинь монетку» → жребий из ctx.rng + флейвор A.9, ответ одним сообщением.
+#[tokio::test]
+async fn coin_branch_uses_seeded_rng_and_flavor() {
+    let llm = MockLlm::new(&[("flavor", &["🪙 Монета сказала: да."])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-coin", 0.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч кинь монетку")).await;
+
+    assert_eq!(tg.texts(), vec!["🪙 Монета сказала: да."]);
+    assert_eq!(llm.count_asked("answer"), 0, "фича не гонит общий ответ");
+    let asked = llm.asked_requests();
+    let flavor = asked.iter().find(|r| r.role.as_str() == "flavor").expect("flavor-вызов");
+    assert!(
+        flavor.user.contains("ОРЁЛ") || flavor.user.contains("РЕШКА"),
+        "в промпт флейвора попадает результат жребия: {}",
+        flavor.user
+    );
+    ctx.store.shutdown().await;
+}
+
+/// Детерминированность жребия (приёмка M3): тот же сид → тот же результат.
+#[tokio::test]
+async fn coin_roll_is_deterministic_for_the_same_seed() {
+    let mut results: Vec<String> = Vec::new();
+    for tag in ["m3-coin-a", "m3-coin-b"] {
+        let llm = MockLlm::new(&[("flavor", &["ok"])]);
+        let tg = MockTg::new();
+        let ctx = mk_ctx(tag, 0.0, llm.clone(), tg.clone()).await;
+        pipeline::process_message(ctx.clone(), text_msg(1, "сыч кинь монетку")).await;
+        let asked = llm.asked_requests();
+        results.push(
+            asked
+                .iter()
+                .find(|r| r.role.as_str() == "flavor")
+                // Промпт вставляет результат в фразу, ищем маркер подстрокой.
+                .map(|r| {
+                    if r.user.contains("ОРЁЛ") {
+                        "ОРЁЛ"
+                    } else if r.user.contains("РЕШКА") {
+                        "РЕШКА"
+                    } else {
+                        ""
+                    }
+                    .to_string()
+                })
+                .unwrap_or_default(),
+        );
+        ctx.store.shutdown().await;
+    }
+    assert_eq!(results[0], results[1], "сид 0xC01B обязан давать один и тот же жребий");
+    assert!(!results[0].is_empty(), "жребий вообще состоялся");
+}
+
+/// «сыч число 5-90» — число строго в диапазоне, из того же ctx.rng.
+#[tokio::test]
+async fn number_branch_stays_in_range() {
+    let llm = MockLlm::new(&[("flavor", &["выпало 42"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-number", 0.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч число 5-90")).await;
+
+    let asked = llm.asked_requests();
+    let flavor = asked.iter().find(|r| r.role.as_str() == "flavor").expect("flavor-вызов");
+    let n: i64 = flavor
+        .user
+        .split_whitespace()
+        .find_map(|w| w.trim_matches(|c: char| !c.is_ascii_digit()).parse::<i64>().ok())
+        .expect("в промпте есть число");
+    assert!((5..=90).contains(&n), "число {n} вне запрошенного 5-90");
+    assert_eq!(tg.texts(), vec!["выпало 42"]);
+    ctx.store.shutdown().await;
+}
+
+/// «кто из нас» берёт ONLY chat_members; пустой чат — честная фраза, без LLM.
+#[tokio::test]
+async fn who_branch_picks_only_known_members() {
+    // Пустой пул (чата нет в базе) — конвейер в этот путь не заходит: инжест
+    // заводит отправителя до ветки «кто из нас», как и у Сыча. Проверяем сам
+    // источник выборки — он пуст для незнакомому чату, и тогда фраза-заглушка.
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-who-empty", 0.0, llm.clone(), tg.clone()).await;
+    assert!(ctx.store.chat_member_names(-777).await.unwrap().is_empty());
+    assert_eq!(ctx.pick(&ctx.store.chat_member_names(-777).await.unwrap()), None);
+    ctx.store.shutdown().await;
+
+    // Чат с двумя участниками: выбор — из их имён.
+    let llm = MockLlm::new(&[("flavor", &["конечно, @ivan"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-who", 0.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(ctx.clone(), msg_from(1, 7, "ivan", "Иван", "привет всем")).await;
+    pipeline::process_message(ctx.clone(), msg_from(2, 8, "maria", "Мария", "привет-привет")).await;
+    tg.sent.lock().unwrap().clear();
+    pipeline::process_message(ctx.clone(), msg_from(3, 8, "maria", "Мария", "сыч кто из нас лучший")).await;
+
+    let asked = llm.asked_requests();
+    let flavor = asked.iter().find(|r| r.role.as_str() == "flavor").expect("flavor-вызов");
+    assert!(
+        flavor.user.contains("@ivan") || flavor.user.contains("@maria"),
+        "выбор только из знакомых участников: {}",
+        flavor.user
+    );
+    assert_eq!(tg.texts(), vec!["конечно, @ivan"]);
+    ctx.store.shutdown().await;
+}
+
+/// 7%-джокер: гейт сказал NO, но жребий реакции выпал → setMessageReaction ушёл.
+#[tokio::test]
+async fn reaction_fires_when_answer_gate_says_no() {
+    let llm = MockLlm::new(&[("should_answer", &["NO"]), ("reaction", &["🔥"])]);
+    let tg = MockTg::new();
+    // p_react = 1.0 — жребий реакции гарантирован (детерминированность приёмки).
+    let ctx = mk_ctx_full("m3-react", 1.0, 1.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(ctx.clone(), text_msg(1, "давайте жить дружно и писать тесты")).await;
+
+    let fired = wait_until(2000, || !tg.reactions.lock().unwrap().is_empty()).await;
+    assert!(fired, "реакция обязана уйти в Telegram");
+    assert_eq!(tg.reactions.lock().unwrap()[0], (-1001, 1, "🔥".to_string()));
+    assert!(tg.sent.lock().unwrap().is_empty(), "ответа при NO не было");
+    ctx.store.shutdown().await;
+}
+
+/// Реакция не положена коротким репликам и реплаям боту (порт условий logic.js:480).
+#[tokio::test]
+async fn reaction_skips_short_text_and_replies_to_bot() {
+    let llm = MockLlm::new(&[("should_answer", &["NO"]), ("reaction", &["🔥"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx_full("m3-react-off", 1.0, 1.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(ctx.clone(), text_msg(1, "ок")).await;
+    pipeline::process_message(ctx.clone(), reply_to_bot_msg(2, "короткий ответ боту")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(tg.reactions.lock().unwrap().is_empty(), "реакций быть не должно");
+    ctx.store.shutdown().await;
+}
+
+/// §9.2 сквозь конвейер: «сыч напомни …» → INSERT reminders + подтверждение,
+/// и НИКАКОГО общего ответа (ветка завершает обработку).
+#[tokio::test]
+async fn remind_branch_stores_reminder_and_confirms() {
+    let when = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let canned = format!(
+        r#"{{"targetTime": "{when}", "reminderText": "созвон", "confirmation": "⏰ Понял, напомню про созвон."}}"#
+    );
+    let llm = MockLlm::new(&[("parse_reminder", &[canned.as_str()])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-remind", 0.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(ctx.clone(), text_msg(7, "сыч напомни завтра в 11:00 про созвон")).await;
+
+    assert_eq!(tg.texts(), vec!["⏰ Понял, напомню про созвон."]);
+    assert_eq!(llm.count_asked("answer"), 0, "напоминание завершает обработку");
+    let due = ctx.store.due_reminders(i64::MAX, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].text, "созвон");
+    assert_eq!(due[0].username.as_deref(), Some("@ivan"), "имя для «⏰ username»");
+    ctx.store.shutdown().await;
+}
+
+/// Тикер разносит напоминание: доставка «⏰ …» в тот же чат/топик и отметка sent.
+#[tokio::test]
+async fn reminder_tick_delivers_and_marks_sent() {
+    use sych_rs::reminders;
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-remind-tick", 0.0, llm.clone(), tg.clone()).await;
+    ctx.store
+        .add_reminder(sych_rs::store::NewReminder {
+            chat_id: -1001,
+            topic_key: "general".into(),
+            user_id: 7,
+            username: Some("@ivan".into()),
+            fire_at: chrono::Utc::now().timestamp() - 5,
+            text: "полить кот".into(),
+        })
+        .await
+        .unwrap();
+    reminders::tick(&ctx).await;
+    // Отметка sent летит в FIFO-писатель огнём-и-забываем: синхронизируемся
+    // через ack записанный следом командой.
+    ctx.store.append_bot_reply(-1001, "general", None, "sync").await.unwrap();
+
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 1, "доставлено одно напоминание");
+    assert!(texts[0].contains("⏰ @ivan, напоминаю!"), "формат как у Сыча: {}", texts[0]);
+    assert!(texts[0].contains("полить кот"));
+    assert_eq!(ctx.store.due_reminders(i64::MAX, 10).await.unwrap().len(), 0, "повтора не будет");
+    ctx.store.shutdown().await;
 }

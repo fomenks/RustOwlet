@@ -183,6 +183,7 @@ async fn run_bot() -> anyhow::Result<()> {
         bot_user_id: me.id.0 as i64,
         http: http.clone(),
         answers: std::sync::atomic::AtomicU64::new(0),
+        rng: std::sync::Arc::new(std::sync::Mutex::new(rand_rng_seed())),
     });
 
     // Фоновый «Архивариус» (M2, §8.1): тикер 60 с, батчи по 20 сообщений.
@@ -190,6 +191,20 @@ async fn run_bot() -> anyhow::Result<()> {
     {
         let wctx = ctx.clone();
         tokio::spawn(async move { sych_rs::dossier::worker_loop(wctx).await });
+    }
+    // Тикер напоминаний (M3, §9.2): тот же ритм 60 с; первый тик немедленный —
+    // просроченные после рестарта доходят сразу.
+    {
+        let wctx = ctx.clone();
+        tokio::spawn(async move { sych_rs::reminders::worker_loop(wctx).await });
+    }
+    // Инструкции: файл → таблица (экспорт их забирал и в M1; источник истины — файл).
+    {
+        let list = sych_rs::persona::load_instructions(&cfg.instructions_path);
+        if !list.is_empty() {
+            tracing::info!("инструкции: {} шт. синхронизировано в БД", list.len());
+            store.sync_instructions(list).await;
+        }
     }
 
     // teloxide 0.17 / dptree: нас интересуют только новые сообщения (редактированные
@@ -270,4 +285,17 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => tracing::info!("пойман SIGINT"),
         _ = term.recv() => tracing::info!("пойман SIGTERM"),
     }
+}
+
+/// Сид общего жребия конвейера: от ОС, а если ОС-энтропия недоступна — от часов
+/// (детерминированные сиды — прерогатива тестов, Ctx::rng там ставится вручную).
+fn rand_rng_seed() -> rand::rngs::StdRng {
+    use rand::SeedableRng as _;
+    rand::rngs::StdRng::try_from_os_rng().unwrap_or_else(|_| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x5EC1_2026);
+        rand::rngs::StdRng::seed_from_u64(nanos)
+    })
 }

@@ -15,6 +15,7 @@ use crate::llm::roles::{self, AnswerBudget, AnswerCtx};
 use crate::llm::Llm;
 use crate::media::{self, Prepared, VisionKind};
 use crate::persona;
+use crate::reminders;
 use crate::search;
 use crate::stats;
 use crate::store::{Ingested, Store};
@@ -32,6 +33,38 @@ pub struct Ctx {
     pub http: reqwest::Client,
     /// Счётчик отправленных ответов — по нему `reflex_every` режет рефлекс.
     pub answers: AtomicU64,
+    /// Общий генератор жребиев (монетка/число/«кто из нас»/1%/7%): в бою seeded
+    /// от ОС, в тестах — детерминированный (приёмка M3 «детерминированный rng»).
+    pub rng: Arc<std::sync::Mutex<rand::rngs::StdRng>>,
+}
+
+impl Ctx {
+    /// Равномерный жребий [0,1) — то же, что `Math.random()` у Сыча.
+    pub fn roll(&self) -> f64 {
+        use rand::Rng as _;
+        self.rng.lock().unwrap().random()
+    }
+
+    /// Целое из [lo, hi] включительно; при hi <= lo — просто lo (защита от «число 90-5»).
+    pub fn roll_range(&self, lo: i64, hi: i64) -> i64 {
+        use rand::Rng as _;
+        if hi <= lo {
+            return lo;
+        }
+        // Делим остаток от 2^64 честно: span заведомо < 2^32, перекос пренебрежим.
+        let span = (hi - lo) as u64;
+        let r = self.rng.lock().unwrap().random::<u64>() % (span + 1);
+        lo + r as i64
+    }
+
+    /// Случайный элемент (для «кто из нас»); пусто → None.
+    pub fn pick<'a, T>(&self, items: &'a [T]) -> Option<&'a T> {
+        if items.is_empty() {
+            return None;
+        }
+        let idx = (self.roll() * items.len() as f64) as usize;
+        items.get(idx.min(items.len() - 1))
+    }
 }
 
 /// Возраст сообщения, после которого оно «старьё» и игнорируется — порт index.js:70-72
@@ -197,6 +230,12 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         .await?;
     let history_block = format_history(&history, HISTORY_FOR_PROMPT);
 
+    // Текст сообщения, на которое ответил пользователь — нужен и парсеру
+    // напоминаний (contextText A.10), и фичам, и промпту.
+    let reply_text = msg
+        .reply_to_message()
+        .and_then(|r| r.text().or(r.caption()).map(str::to_string));
+
     // [17] Точная строка «сыч стата/статистика» — репорт из llm_calls (M1).
     if triggers::is_stats_request(&clean_lower) {
         let report = stats::render(&ctx.store.stats_today().await?);
@@ -214,22 +253,24 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // [18-19] Остальные триггеры Сыча: распознаны реестром, обработчики — M3.
+    // [18] «напомни|напоминай» при обращении — M3, §9.2: A.10 → INSERT reminders →
+    // подтверждение. Не распарсилось время — как у Сыча, уходим в общий ответ.
     let detected = triggers::detect(&clean_lower, is_direct);
-    for t in &detected {
-        match t {
-            triggers::Trigger::Remind => {
-                // TODO(M3): json::<Reminder>(parseReminder A.10) + INSERT reminders.
-                tracing::debug!("триггер «напомни» — обработчик в M3, уходит в общий ответ");
-            }
-            triggers::Trigger::About(_) => {} // разберём досье-веткой ниже
-            triggers::Trigger::Coin | triggers::Trigger::Number(..) | triggers::Trigger::Who => {
-                // TODO(M3): монетка/число/«кто из нас» + flavor (A.9).
-                tracing::debug!("развлекательный триггер — в M3, уходит в общий ответ");
-            }
-            triggers::Trigger::Stata => {} // обработан выше
+    if detected.contains(&triggers::Trigger::Remind)
+        && !has_media
+        && let Some(uid) = msg.from.as_ref().map(|u| u.id.0 as i64)
+    {
+        let username = msg.from.as_ref().and_then(|u| u.username.clone());
+        if reminders::handle(ctx, chat_id, &topic_key, message_id, uid, username, &text, reply_text.as_deref())
+            .await?
+        {
+            drop(typing);
+            return Ok(());
         }
     }
+
+    // [19] Остальные триггеры Сыча: About — досье-веткой ниже (M2), Stata — выше.
+    // Остальные обработчики — под [19.6].
 
     // [19.5] Досье-ответы (M2, A.8): «сыч кто я?» и «расскажи про X» идут через
     // профиль, а не через болтовню с personalInfo (требование вехи; карта §4.2).
@@ -259,11 +300,44 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         }
     }
 
+    // [19.6] Развлекуха (M3, logic.js:433-457): монетка / «число N-M» / «кто из нас».
+    // Порядок веток = порядок Сыча; жребии — из ctx.rng (тесты сидят детерминированно).
+    for t in &detected {
+        match t {
+            triggers::Trigger::Coin => {
+                // Порт Math.random() > 0.5 ? "ОРЁЛ" : "РЕШКА".
+                let result = if ctx.roll() > 0.5 { "ОРЁЛ" } else { "РЕШКА" };
+                let answer = roles::flavor(&ctx.llm, "подбросить монетку", result, chat_id).await;
+                return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
+            }
+            triggers::Trigger::Number(lo, hi) => {
+                let rand = ctx.roll_range(*lo, *hi);
+                let task = format!("выбрать число {lo}-{hi}");
+                let answer = roles::flavor(&ctx.llm, &task, &rand.to_string(), chat_id).await;
+                return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
+            }
+            triggers::Trigger::Who => {
+                // «кто из нас» берёт ONLY участников chat_members — как getRandomUser
+                // по ключам chats.users (storage.js:164-170), а не всю таблицу users.
+                let members = ctx.store.chat_member_names(chat_id).await.unwrap_or_default();
+                let answer = match ctx.pick(&members) {
+                    None => "Никого не знаю пока.".to_string(),
+                    Some(name) => {
+                        let task = format!("выбрать случайного человека из чата на вопрос \"{text}\"");
+                        roles::flavor(&ctx.llm, &task, name, chat_id).await
+                    }
+                };
+                return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
+            }
+            _ => {}
+        }
+    }
+
     // [20] Решение отвечать: обращение → всегда; иначе жребий p и YES/NO-гейт.
     let mut should_answer = is_direct;
     if !should_answer
         && text.chars().count() > 10
-        && rand::random::<f64>() < ctx.cfg.p_prob
+        && ctx.roll() < ctx.cfg.p_prob
     {
         let gate_block = format_history(&history, HISTORY_FOR_GATE);
         should_answer = roles::yes_no(
@@ -276,8 +350,9 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         tracing::info!(should_answer, "жребий сыгран, гейт решил");
     }
 
-    // [21] Реакции 7% — M3 (там же allowlist ~70 emoji и setMessageReaction).
+    // [21] Не ответил — может, хотя бы отреакирует (M3, 7% джокер logic.js:480).
     if !should_answer {
+        maybe_react(ctx, message_id, chat_id, &text, reply_to_bot, &history).await;
         return Ok(());
     }
 
@@ -468,6 +543,42 @@ async fn describe_or_placeholder(ctx: &Arc<Ctx>, profile: Option<crate::store::P
             persona::error_reply(&e.to_string())
         }
     }
+}
+
+/// Реакция-эмодзи 7% (M3, logic.js:480): fire-and-forget после решения НЕ отвечать.
+/// Условия Сыча: не реплай боту, текст >10, жребий < p_react. Ошибки глотаются —
+/// реакция косметика, ронять конвейер или спамить в лог она не вправе.
+async fn maybe_react(
+    ctx: &Arc<Ctx>,
+    message_id: i64,
+    chat_id: i64,
+    text: &str,
+    reply_to_bot: bool,
+    history: &[(String, String)],
+) {
+    if reply_to_bot || text.chars().count() <= 10 {
+        return;
+    }
+    if ctx.roll() >= ctx.cfg.p_react {
+        return;
+    }
+    let ctx = ctx.clone();
+    let text = text.to_string();
+    let history_block = format_history(history, HISTORY_FOR_GATE);
+    // Порт context: последние ~10 сообщений + само сообщение для реакции.
+    let context = format!("{history_block}\nСообщение для реакции: {text}");
+    tokio::spawn(async move {
+        let emoji = roles::reaction(&ctx.llm, &context, chat_id).await;
+        match emoji {
+            Some(e) => {
+                let r = ctx.tg.clone().set_reaction(chat_id, message_id, e).await;
+                if let Err(err) = r {
+                    tracing::debug!("реакцию не приняли: {err:#}");
+                }
+            }
+            None => tracing::debug!("модель не стала реагировать (NULL)"),
+        }
+    });
 }
 
 /// Одиночный ответ (досье/отказ): чанками в ленту + в историю, typing гасим.

@@ -61,8 +61,7 @@ pub struct Config {
     pub effort_archive: Effort,
     /// Вероятность добровольного вмешательства в разговор (карта §1.3, 1%).
     pub p_prob: f64,
-    /// Вероятность эмодзи-реакции (7%); ветка появится в M3.
-    #[allow(dead_code)]
+    /// Вероятность эмодзи-реакции (7%, порт джокера logic.js:480).
     pub p_react: f64,
     /// Размер ленты чата, которую храним и читаем из messages (ring-30 у Сыча).
     pub context_size: usize,
@@ -70,8 +69,8 @@ pub struct Config {
     pub buffer_size: usize,
     /// Лимит скачивания медиа через getFile (20 МБ — потолок Telegram).
     pub max_media_mb: u32,
-    /// Allowlist доменов для картинок по URL (SSRF-политика); M3.
-    #[allow(dead_code)]
+    /// Allowlist доменов для картинок по URL (SSRF-политика §13.10); пусто = все,
+    /// но приватные адреса запрещены всегда.
     pub search_domains_allow: String,
     /// База DDG html-выдачи; отдельный knob, чтобы приёмка §12.1 могла подменить
     /// её на битый URL и проверить фолбэк Wikipedia (и тесты гоняют на заглушке).
@@ -80,6 +79,11 @@ pub struct Config {
     pub search_wiki_base: String,
     /// Рефлекс делать на каждом N-м ответе (защита бюджета, риск §13.8); 1 = каждый.
     pub reflex_every: u64,
+    /// Имя systemd-юнита для /restart (M3); вне systemd команда честно отказывает.
+    pub systemd_unit: String,
+    /// Файл персональных спец-инструкций (порт instructions.json): читается на
+    /// каждый ответ — hot-reload «бесплатно», как fs.readFileSync у Сыча.
+    pub instructions_path: PathBuf,
 }
 
 fn get_str(name: &str) -> anyhow::Result<String> {
@@ -173,6 +177,8 @@ impl Config {
                 .trim_end_matches('/')
                 .to_string(),
             reflex_every: get_parsed("SYCH_REFLEX_EVERY", 1u64, ">=1")?.max(1),
+            systemd_unit: get_opt_str("SYCH_SYSTEMD_UNIT", "sych-rs"),
+            instructions_path: PathBuf::from(get_opt_str("SYCH_INSTRUCTIONS_PATH", "data/instructions.json")),
         })
     }
 
@@ -205,6 +211,8 @@ impl Config {
             search_ddg_base: "https://html.duckduckgo.com/html".into(),
             search_wiki_base: "https://ru.wikipedia.org".into(),
             reflex_every: 1,
+            systemd_unit: "sych-rs-test".into(),
+            instructions_path: std::env::temp_dir().join("sych-test-instructions.json"),
         }
     }
 }

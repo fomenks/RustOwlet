@@ -229,6 +229,17 @@ pub fn personal_info(profile: Option<&Profile>) -> String {
     }
 }
 
+/// То же + спец-инструкция пользователя (M3): у Сыча personalInfo собирался как
+/// `СПЕЦ-ИНСТРУКЦИЯ` (ai.js:227) плюс `ДОСЬЕ` (ai.js:228-235) — порядок тот же.
+pub fn personal_info_with_instruction(profile: Option<&Profile>, instruction: &str) -> String {
+    let mut out = String::new();
+    if !instruction.trim().is_empty() {
+        out.push_str(&format!("\n!!! СПЕЦ-ИНСТРУКЦИЯ !!!\n{instruction}\n"));
+    }
+    out.push_str(&personal_info(profile));
+    out
+}
+
 /// Досье-данные для A.8 в том виде, как их видит модель (JS отдавал весь
 /// профиль объекта через JSON.stringify).
 pub fn profile_json(p: &Profile) -> String {
@@ -416,6 +427,7 @@ mod tests {
     }
 
     fn ctx_with(llm: Arc<dyn Llm>, store: Store) -> Arc<Ctx> {
+        use rand::SeedableRng as _;
         let cfg = crate::config::Config::test_value(std::env::temp_dir().join("sych-dossier-x.db"));
         Arc::new(Ctx {
             cfg: Arc::new(cfg),
@@ -425,6 +437,7 @@ mod tests {
             bot_user_id: 1,
             http: reqwest::Client::new(),
             answers: AtomicU64::new(0),
+            rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(7))),
         })
     }
 

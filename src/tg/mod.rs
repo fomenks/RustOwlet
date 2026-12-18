@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use teloxide::net::Download as _;
-use teloxide::payloads::{SendChatActionSetters, SendMessageSetters};
+use teloxide::payloads::{SendChatActionSetters, SendMessageSetters, SetMessageReactionSetters};
 use teloxide::prelude::Requester;
 use teloxide::types::{
-    ChatAction, ChatId, LinkPreviewOptions, MessageId, ParseMode, ReplyParameters, ThreadId,
+    ChatAction, ChatId, LinkPreviewOptions, MessageId, ParseMode, ReactionType, ReplyParameters,
+    ThreadId,
 };
 use teloxide::Bot;
 use tokio::task::JoinHandle;
@@ -31,7 +32,7 @@ pub struct OutMsg {
     pub markdown: bool,
 }
 
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// Абстракция отправки: боевая реализация — teloxide, в интеграционных тестах —
 /// накопитель сообщений. `send` возвращает message id доставленного сообщения
@@ -43,6 +44,12 @@ pub trait TgSender: Send + Sync {
     /// getFile + скачивание содержимого (медиа-ветка §5.2). Проверяет лимит по
     /// метаданным файла, чтобы не качать 20-мегабайтные хвосты впустую.
     fn fetch_file(self: Arc<Self>, file_id: String, max_bytes: u64) -> BoxFuture<anyhow::Result<Vec<u8>>>;
+    /// Реакция-эмодзи (M3, 7%-ветка). Ошибку глотает вызывающий — как `catch {}` у Сыча.
+    fn set_reaction(self: Arc<Self>, chat_id: i64, message_id: i64, emoji: String) -> BoxFuture<anyhow::Result<()>>;
+    /// Выйти из чата (security-протокол M3). Ошибка — только лог.
+    fn leave_chat(self: Arc<Self>, chat_id: i64) -> BoxFuture<()>;
+    /// Статус юзера в чате строчкой: creator|administrator|member|restricted|left|kicked.
+    fn get_chat_member_status(self: Arc<Self>, chat_id: i64, user_id: i64) -> BoxFuture<anyhow::Result<String>>;
 }
 
 /// Бот + кэшированный профиль из getMe. botId у Сыча брался из префикса токена
@@ -122,6 +129,46 @@ impl TgSender for TgSenderImpl {
             Ok(buf)
         })
     }
+
+    fn set_reaction(self: Arc<Self>, chat_id: i64, message_id: i64, emoji: String) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(async move {
+            self.bot
+                .set_message_reaction(ChatId(chat_id), MessageId(message_id as i32))
+                .reaction(vec![ReactionType::Emoji { emoji }])
+                .await
+                .context("setMessageReaction не ушёл")?;
+            Ok(())
+        })
+    }
+
+    fn leave_chat(self: Arc<Self>, chat_id: i64) -> BoxFuture<()> {
+        Box::pin(async move {
+            match self.bot.leave_chat(ChatId(chat_id)).await {
+                Ok(_) => tracing::info!("вышел из чата {chat_id}"),
+                Err(e) => tracing::warn!("leave_chat({chat_id}) не прошёл: {e}"),
+            }
+        })
+    }
+
+    fn get_chat_member_status(self: Arc<Self>, chat_id: i64, user_id: i64) -> BoxFuture<anyhow::Result<String>> {
+        Box::pin(async move {
+            let m = self
+                .bot
+                .get_chat_member(ChatId(chat_id), teloxide::types::UserId(user_id.unsigned_abs()))
+                .await
+                .context("getChatMember не прошёл")?;
+            // Имена — ровно как в ответе Bot API (JS-Сыч сравнивал строки статуса).
+            let s = match m.status() {
+                teloxide::types::ChatMemberStatus::Owner => "creator",
+                teloxide::types::ChatMemberStatus::Administrator => "administrator",
+                teloxide::types::ChatMemberStatus::Member => "member",
+                teloxide::types::ChatMemberStatus::Restricted => "restricted",
+                teloxide::types::ChatMemberStatus::Left => "left",
+                teloxide::types::ChatMemberStatus::Banned => "kicked",
+            };
+            Ok(s.to_string())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +187,15 @@ pub mod stubs {
         }
         fn fetch_file(self: Arc<Self>, _file_id: String, _max: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
             Box::pin(async { anyhow::bail!("в NullSender файлов нет") })
+        }
+        fn set_reaction(self: Arc<Self>, _: i64, _: i64, _: String) -> BoxFuture<anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn leave_chat(self: Arc<Self>, _: i64) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+        fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
+            Box::pin(async { anyhow::bail!("в NullSender нет чат-мемберов") })
         }
     }
 }
@@ -387,6 +443,15 @@ mod tests {
             }
             fn fetch_file(self: Arc<Self>, _: String, _: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
                 Box::pin(async { anyhow::bail!("файлов нет") })
+            }
+            fn set_reaction(self: Arc<Self>, _: i64, _: i64, _: String) -> BoxFuture<anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn leave_chat(self: Arc<Self>, _: i64) -> BoxFuture<()> {
+                Box::pin(async {})
+            }
+            fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
+                Box::pin(async { anyhow::bail!("нет статусов") })
             }
         }
         let flaky = Arc::new(FlakyMarkdown {
