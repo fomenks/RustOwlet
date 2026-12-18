@@ -199,6 +199,193 @@ fn encode_base64(input: &[u8], out: &mut String) {
     }
 }
 
+// ---------- Картинки по URL: SSRF-политика (M3, §13.10) ----------
+
+/// Порт regex Сыча logic.js:576: /https?:\/\/[^\s]+?\.(jpg|jpeg|png|webp|gif|bmp)/i
+/// (ленивая — хвост вида `?x=1` в матч не попадает). Возвращает первую ссылку-картинку.
+pub fn extract_image_url(text: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        fancy_regex::Regex::new(r"(?i)https?://[^\s]+?\.(jpg|jpeg|png|webp|gif|bmp)")
+            .expect("регулярка из константы")
+    });
+    re.find(text).ok().flatten().map(|m| m.as_str().to_string())
+}
+
+/// Адреса, в которые бот не ходит никогда (SSRF: metadata-облака, соседние
+/// сервисы, сам хост). Проверяется и сам хост, и каждый редирект.
+pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr as I;
+    match ip {
+        I::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // 0.0.0.0/8 «эта сеть» + carrier-grade NAT 100.64.0.0/10 —
+                // в std отдельных предикатов нет.
+                || o[0] == 0
+                // CGNAT 100.64.0.0/10: второй октет 64..=127, то есть старшие
+                // два бита ровно «01».
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        I::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            // ::ffff:a.b.c.d — IPv4-мэппинг: решаем по вложенному v4.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(I::V4(v4));
+            }
+            let s = v6.segments();
+            // fc00::/7 (ULA) и fe80::/10 (link-local) — вручную, std-API нет.
+            (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Host в allowlist доменов (пустой allowlist = «домены не ограничены», но
+/// IP-политика всё равно действует). Совпадение точное или по поддомену.
+fn domain_allowed(host: &str, allow: &str) -> bool {
+    let allow = allow.trim();
+    if allow.is_empty() {
+        return true;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_lowercase();
+    allow.split(',').map(str::trim).filter(|d| !d.is_empty()).any(|d| {
+        let d = d.trim_start_matches('.').to_lowercase();
+        host == d || host.ends_with(&format!(".{d}"))
+    })
+}
+
+/// Первичная проверка URL (схема/домен/IP-литерал). Отдельная функция — чтобы
+/// политику можно было крыть юнитами без сети.
+pub fn ssrf_check_url(url: &reqwest::Url, allow_domains: &str) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("схема {} не http(s)", url.scheme()));
+    }
+    let host = url.host_str().ok_or("в URL нет хоста")?;
+    if !domain_allowed(host, allow_domains) {
+        return Err(format!("домен {host} не в SYCH_SEARCH_DOMAINS_ALLOW"));
+    }
+    // url crate отдаёт IPv6-литерал в скобках («[::1]») — снимаем, иначе parse не сработает.
+    if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>()
+        && is_forbidden_ip(ip)
+    {
+        return Err(format!("{ip} — приватный/служебный адрес"));
+    }
+    Ok(())
+}
+
+/// Все адрес(а) хоста публичные? Резолвим стандартным механизмом (без new-крейтов):
+/// любой приватный ответ DNS — отказ (conservative: split-horizon не проходим).
+pub async fn ssrf_check_host(url: &reqwest::Url) -> Result<(), String> {
+    let host = url.host_str().ok_or("в URL нет хоста")?;
+    if host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return Ok(()); // литерал уже проверен в ssrf_check_url
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let hostp = (host.to_string(), port);
+    let addrs: Vec<std::net::IpAddr> = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs as _;
+        match hostp.to_socket_addrs() {
+            Ok(it) => it.map(|a| a.ip()).collect(),
+            Err(_) => Vec::new(),
+        }
+    })
+    .await
+    .map_err(|e| format!("резолв {host}: {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!("{host} не резолвится"));
+    }
+    if let Some(bad) = addrs.iter().find(|ip| is_forbidden_ip(**ip)) {
+        return Err(format!("{host} резолвится в запрещённый {bad}"));
+    }
+    Ok(())
+}
+
+/// Картинка по URL → vision-часть. Полный круг проверок (§13.10):
+/// http(s) → allowlist домена → резолв в публичные адреса → запрос БЕЗ
+/// автосредиректов и перепроверка каждого Location → content-type image/* →
+/// тело ≤ лимита. Ошибка — человекочитаемая строка для лога, конвейер
+/// продолжает отвечать текстом.
+pub async fn fetch_url_image(allow_domains: &str, max_bytes: u64, raw: &str) -> Result<Prepared, String> {
+    let mut url: reqwest::Url = raw.try_into().map_err(|e| format!("кривой URL: {e}"))?;
+    for hop in 0..=3usize {
+        ssrf_check_url(&url, allow_domains)?;
+        ssrf_check_host(&url).await?;
+        // Клиент на каждый hop: redirect Policy::none, чтобы редирект не утащил
+        // в loopback «внутри» одного запроса.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) sych-rs")
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|e| format!("запрос не дошёл: {e}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("редирект без Location")?;
+            url = url.join(loc).map_err(|e| format!("кривой Location: {e}"))?;
+            tracing::debug!("картинка-URL: редирект {hop} → {url}");
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/jpeg")
+            .split(';')
+            .next()
+            .unwrap_or("image/jpeg")
+            .to_string();
+        if !ctype.starts_with("image/") {
+            return Err(format!("это не картинка ({ctype})"));
+        }
+        if let Some(len) = resp.content_length()
+            && len > max_bytes
+        {
+            return Err(format!("{} байт — больше лимита {max_bytes}", len));
+        }
+        // Тело читаем посчётно: response.chunk() без внешних крейтов, счётчик
+        // отсекает жадный ответ ровно на лимите (second gate после content-length).
+        let mut body: Vec<u8> = Vec::new();
+        let mut resp = resp;
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("тело оборвалось: {e}"))? {
+            if body.len() + chunk.len() > max_bytes as usize {
+                return Err("тело больше лимита (по факту скачивания)".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.is_empty() {
+            return Err("пустое тело".into());
+        }
+        // kind «document»+image/* mime = «картинка-документ»: тот же vision-путь
+        // с фактическим mime (png/webp/gif эндпоинт принимает как есть).
+        return prepare("document", &ctype, body.len() as u64, false, None, &body)
+            .map_err(|r| r.persona_line());
+    }
+    Err("слишком много редиректов".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +495,80 @@ mod tests {
         let Prepared::TextDoc { text, .. } = p else { panic!("ожидался текст") };
         assert!(text.chars().count() <= DOC_TEXT_CAP + "…[обрезано]".chars().count());
         assert!(text.ends_with("…[обрезано]"));
+    }
+
+    #[test]
+    fn ssrf_ip_policy_table() {
+        // Приёмка M3: 127.0.0.1, 10.x, 169.254.169.254, ::1 и вся остальная
+        // внутренняя адресация обязаны быть отбиты.
+        let forbidden = [
+            "127.0.0.1", "127.5.5.5", "::1", "10.0.0.5", "10.255.255.255", "172.16.3.4",
+            "192.168.0.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "100.127.9.9",
+            "224.0.0.1", "fe80::1", "fc00::1", "fd12:3456::7890", "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ];
+        for a in forbidden {
+            let ip: std::net::IpAddr = a.parse().unwrap();
+            assert!(is_forbidden_ip(ip), "{a} обязан быть запрещён");
+        }
+        let allowed = [
+            "8.8.8.8", "1.1.1.1", "149.154.167.220", "185.15.59.224",
+            "2606:2800:220:1de:21c0:d972:1f2:2a", "2001:4860:4860::8888",
+        ];
+        for a in allowed {
+            let ip: std::net::IpAddr = a.parse().unwrap();
+            assert!(!is_forbidden_ip(ip), "{a} обязан быть разрешён");
+        }
+    }
+
+    #[test]
+    fn ssrf_url_checks() {
+        let deny = ["http://127.0.0.1/a.png", "http://[::1]/a.png", "http://10.1.2.3/a.jpg",
+                    "http://169.254.169.254/latest/meta-data.png", "ftp://example.com/a.png"];
+        for u in deny {
+            let url: reqwest::Url = u.parse().unwrap();
+            assert!(ssrf_check_url(&url, "").is_err(), "обязан отбит: {u}");
+        }
+        let ok: reqwest::Url = "http://8.8.8.8/a.png".parse().unwrap();
+        assert!(ssrf_check_url(&ok, "").is_ok(), "публичный IP-литерал проходит");
+
+        // Allowlist доменов (SYCH_SEARCH_DOMAINS_ALLOW), поддомены включительно.
+        let sub: reqwest::Url = "https://cdn.example.com/a.png".parse().unwrap();
+        assert!(ssrf_check_url(&sub, "example.com").is_ok());
+        let evil: reqwest::Url = "https://evil.com/a.png".parse().unwrap();
+        assert!(ssrf_check_url(&evil, "example.com").is_err());
+        let fake: reqwest::Url = "https://notexample.com/a.png".parse().unwrap();
+        assert!(ssrf_check_url(&fake, "example.com").is_err(), "хвост-подстрока не прокатывает");
+    }
+
+    #[tokio::test]
+    async fn ssrf_host_resolution_rejects_localhost_name() {
+        // «localhost» резолвится в ::1/127.0.0.1 — политика обязана смотреть на
+        // адрес после резолва, а не только на литералы.
+        let url: reqwest::Url = "http://localhost:9/x.png".parse().unwrap();
+        ssrf_check_url(&url, "").unwrap(); // сам хост — не литерал, тут чисто
+        let err = ssrf_check_host(&url).await.expect_err("localhost в приват — отказ");
+        assert!(err.contains("запрещ") || err.contains("не резолвится"), "{err}");
+    }
+
+    #[test]
+    fn extract_image_url_ports_js_regex() {
+        assert_eq!(
+            extract_image_url("вот https://x.com/a.PNG?y=1 смотри").as_deref(),
+            Some("https://x.com/a.PNG"),
+            "ленивая регулярка: query в матч не входит"
+        );
+        assert_eq!(
+            extract_image_url("https://a.b/img.jpeg").as_deref(),
+            Some("https://a.b/img.jpeg")
+        );
+        // Паритет с JS: регулярка без якоря, «.gif» матчится и внутри «.gifz» —
+        // берётся префикс (у Сыча ровно так же, logic.js:574).
+        assert_eq!(
+            extract_image_url("https://a.b/x.gifz").as_deref(),
+            Some("https://a.b/x.gif")
+        );
+        assert!(extract_image_url("текст без ссылок").is_none());
     }
 
     // ---------- живые vision-доказательства (протокол §1c/§1e) ----------

@@ -325,6 +325,142 @@ pub async fn describe(
     Ok(text)
 }
 
+// ---------- Роли вехи M3 ----------
+
+/// Allowlist эмодзи-реакций — дословный порт массива ai.js:313 (тот же набор
+/// принимает Bot API для обычных ботов; составные ZWJ-последовательности
+/// недостижимы: регулярка вытаскивает первый скаляр, как в JS).
+pub const ALLOWED_EMOJI: &[&str] = &[
+    "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢", "🎉", "🤩",
+    "🤮", "💩", "🙏", "👌", "🕊", "🤡", "🥱", "🥴", "😍", "🐳", "❤‍🔥", "🌚", "🌭",
+    "💯", "🤣", "⚡", "🍌", "🏆", "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈",
+    "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈", "😇", "😨", "🤝", "✍", "🤗",
+    "🫡", "🎅", "🎄", "☃", "💅", "🤪", "🗿", "🆒", "💘", "🙉", "🦄", "😘", "💊",
+    "🙊", "😎", "👾", "🤷‍♂", "🤷", "🤷‍♀", "😡",
+];
+
+/// Первый pictographic-скаляр строки — порт JS-регулярки
+/// `(\p{Emoji_Presentation}|\p{Extended_Pictographic})/u` (ai.js:316).
+fn first_pictogram(text: &str) -> Option<&str> {
+    static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        fancy_regex::Regex::new(r"[\p{Emoji_Presentation}\p{Extended_Pictographic}]")
+            .expect("unicode-свойства компилируются")
+    });
+    let m = re.find(text).ok().flatten()?;
+    let piece = &text[m.range()];
+    // «2» и «#» тоже Extended_Pictographic (как в JS) — но в allowlist их нет,
+    // отсекаем сразу: поведение то же, защита нагляднее.
+    if piece.is_ascii() {
+        return None;
+    }
+    Some(piece)
+}
+
+/// Выбор эмодзи из ответа модели: первый pictogram, и только если он в allowlist
+/// (проверка «в коде», контракт контрактов архитектуры §3). NULL/текст/чужой emoji — None.
+pub fn pick_allowed_emoji(text: &str) -> Option<String> {
+    let cand = first_pictogram(text)?;
+    ALLOWED_EMOJI.iter().find(|e| **e == cand).map(|e| e.to_string())
+}
+
+/// Реакция на сообщение (A.6, 7%-шанс). Ставка гейтов (таблица §6.3):
+/// effort none, 700. Провал вызова = None — как `catch → null` у Сыча.
+pub async fn reaction(llm: &Arc<dyn Llm>, context: &str, chat_id: i64) -> Option<String> {
+    let req = ChatRequest {
+        role: Role::Reaction,
+        system: None,
+        user: prompts::reaction(context, &ALLOWED_EMOJI.join(" ")),
+        parts: Vec::new(),
+        max_tokens: MAX_TOKENS_GATE,
+        effort: Effort::None,
+        temperature: Some(0.2),
+        json_mode: false,
+        chat_id: Some(chat_id),
+    };
+    let outcome = llm.clone().ask(req).await.ok()?;
+    pick_allowed_emoji(&outcome.text)
+}
+
+/// Flavor-фраза для монетки/числа/«кто из нас» (A.9). Провал — голое значение
+/// результата (порт фолбэка `catch → result` ai.js:390).
+pub async fn flavor(llm: &Arc<dyn Llm>, task: &str, result: &str, chat_id: i64) -> String {
+    let req = ChatRequest {
+        role: Role::Flavor,
+        system: Some(prompts::SYSTEM.to_string()),
+        user: prompts::flavor(task, result),
+        parts: Vec::new(),
+        max_tokens: MAX_TOKENS_ANSWER,
+        effort: Effort::None,
+        temperature: Some(0.9),
+        json_mode: false,
+        chat_id: Some(chat_id),
+    };
+    match llm.clone().ask(req).await {
+        Ok(o) => {
+            let mut t = clean_reply(&o.text);
+            // Порт .replace(/^["']|["']$/g,''): кавычки по краям — мусор оформления.
+            while t.starts_with('"') || t.starts_with('\'') || t.starts_with('«') {
+                t.remove(0);
+                t = t.trim_start().to_string();
+            }
+            while t.ends_with('"') || t.ends_with('\'') || t.ends_with('»') {
+                t.pop();
+                t = t.trim_end().to_string();
+            }
+            if t.trim().is_empty() {
+                result.to_string()
+            } else {
+                t
+            }
+        }
+        Err(e) => {
+            tracing::warn!("flavor упал ({e}), отдаю голый результат");
+            result.to_string()
+        }
+    }
+}
+
+/// Разбор «напомни …» (A.10) в JSON; targetTime — строка/число/null как
+/// прилетит, решают `resolve_fire_at` + валидация в reminders.rs.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ReminderParse {
+    #[serde(rename = "targetTime", default)]
+    pub target_time: Option<serde_json::Value>,
+    #[serde(rename = "reminderText", default)]
+    pub reminder_text: String,
+    #[serde(default)]
+    pub confirmation: String,
+}
+
+pub async fn parse_reminder(
+    llm: &Arc<dyn Llm>,
+    now: &str,
+    tz: &str,
+    user_text: &str,
+    context_text: &str,
+    chat_id: i64,
+) -> Option<ReminderParse> {
+    let prompt = prompts::parse_reminder(now, tz, user_text, context_text);
+    let mut p: ReminderParse =
+        json(llm, Role::ParseReminder, prompt, Some(chat_id), Effort::None).await?;
+    let empty = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty() || s.eq_ignore_ascii_case("null"),
+        _ => false,
+    };
+    if p.target_time.as_ref().is_some_and(empty) {
+        p.target_time = None;
+    }
+    if p.reminder_text.trim().is_empty() {
+        p.reminder_text.clear();
+    }
+    if p.confirmation.trim().is_empty() {
+        p.confirmation = format!("⏰ Окей, напомню про {}", p.reminder_text);
+    }
+    Some(p)
+}
+
 /// Тот же пояс, что у `json`, но с индивидуальной ставкой max_tokens.
 async fn json_with_budget<T: DeserializeOwned>(
     llm: &Arc<dyn Llm>,
@@ -437,21 +573,8 @@ mod tests {
             openai_base_url: "http://localhost:1".into(),
             openai_api_keys: vec!["k".into()],
             llm_model: "m".into(),
-            admin_user_id: None,
-            tz: chrono_tz::Europe::Moscow,
-            ip_pins: String::new(),
-            db_path: std::env::temp_dir().join("sych-unused.db"),
-            effort_answer: Effort::None,
-            effort_archive: Effort::Low,
             p_prob: 1.0,
-            p_react: 0.0,
-            context_size: 30,
-            buffer_size: 20,
-            max_media_mb: 20,
-            search_domains_allow: String::new(),
-            search_ddg_base: "https://html.duckduckgo.com/html".into(),
-            search_wiki_base: "https://ru.wikipedia.org".into(),
-            reflex_every: 1,
+            ..Config::test_value(std::env::temp_dir().join("sych-unused.db"))
         }
     }
 

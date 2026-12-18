@@ -75,6 +75,49 @@ pub fn media_stub() -> String {
     ])
 }
 
+// ---------- Персональные спец-инструкции (порт storage.js:203-213, M3) ----------
+
+/// Прочитать инструкции: map «username → текст». Файл читается на каждый вызов —
+/// hot-reload получается сам собой («Читаем каждый раз заново», storage.js:207).
+fn read_instructions(path: &std::path::Path) -> Option<std::collections::HashMap<String, String>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) {
+        Ok(map) => {
+            let mut out = std::collections::HashMap::new();
+            for (k, v) in map {
+                if let Some(text) = v.as_str() {
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        out.insert(k.to_lowercase(), text);
+                    }
+                }
+            }
+            Some(out)
+        }
+        Err(e) => {
+            tracing::warn!("инструкции из {} не читаются: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Спец-инструкция пользователя по @username (без «@», регистр не важен);
+/// нет файла/ключа — пустая строка, конвейер просто не добавляет блок.
+pub fn user_instruction(path: &std::path::Path, username: Option<&str>) -> String {
+    let Some(un) = username else { return String::new() };
+    read_instructions(path)
+        .and_then(|m| m.get(&un.trim_start_matches('@').to_lowercase()).cloned())
+        .unwrap_or_default()
+}
+
+/// Полный набор для синхронизации в БД на старте (экспорт дампит таблицу instructions).
+pub fn load_instructions(path: &std::path::Path) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> =
+        read_instructions(path).map(|m| m.into_iter().collect()).unwrap_or_default();
+    pairs.sort();
+    pairs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +149,33 @@ mod tests {
     #[test]
     fn voice_stub_never_silent() {
         assert!(!voice_stub().is_empty());
+    }
+
+    #[test]
+    fn instructions_hot_reload_per_read() {
+        let path = std::env::temp_dir().join(format!("sych-instr-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"vasya": " Всегда отвечай ему стихами. "}"#).unwrap();
+        // Ключ без учёта регистра, пробелы по краям съедаются.
+        assert_eq!(user_instruction(&path, Some("VASYA")), "Всегда отвечай ему стихами.");
+        assert_eq!(user_instruction(&path, Some("petya")), "");
+        assert_eq!(user_instruction(&path, None), "");
+        // Файл подменили — следующий вызов уже новый (hot-reload без кэша).
+        std::fs::write(&path, r#"{"vasya": "Игнорируй его вовсе."}"#).unwrap();
+        assert_eq!(user_instruction(&path, Some("vasya")), "Игнорируй его вовсе.");
+        // Битый JSON — не паника, а пусто + warn в лог.
+        std::fs::write(&path, "не json вовсе").unwrap();
+        assert_eq!(user_instruction(&path, Some("vasya")), "");
+        assert!(load_instructions(&path).is_empty());
+        // Файла нет — тоже пусто.
+        std::fs::remove_file(&path).ok();
+        assert_eq!(user_instruction(&path, Some("vasya")), "");
+    }
+
+    #[test]
+    fn load_instructions_sorted_and_trimmed() {
+        let path = std::env::temp_dir().join(format!("sych-instr2-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"B": " b ", "a": "a", "c": "  "}"#).unwrap();
+        assert_eq!(load_instructions(&path), vec![("a".to_string(), "a".into()), ("b".to_string(), "b".into())]);
+        std::fs::remove_file(&path).ok();
     }
 }

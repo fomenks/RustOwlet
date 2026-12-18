@@ -662,23 +662,10 @@ mod tests {
         Config {
             telegram_token: "1:x".into(),
             openai_base_url: "http://127.0.0.1:1".into(),
-            openai_api_keys: vec!["k".into()],
             llm_model: "m".into(),
-            admin_user_id: None,
-            tz: chrono_tz::Europe::Moscow,
-            ip_pins: String::new(),
-            db_path: std::env::temp_dir().join("sych-search-unused.db"),
-            effort_answer: crate::config::Effort::None,
-            effort_archive: crate::config::Effort::Low,
-            p_prob: 0.0,
-            p_react: 0.0,
-            context_size: 30,
-            buffer_size: 20,
-            max_media_mb: 20,
-            search_domains_allow: String::new(),
             search_ddg_base: format!("http://{addr}/html"),
             search_wiki_base: format!("http://{addr}"),
-            reflex_every: 1,
+            ..Config::test_value(std::env::temp_dir().join("sych-search-unused.db"))
         }
     }
 

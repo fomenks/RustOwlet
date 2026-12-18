@@ -28,20 +28,13 @@ pub enum Role {
     ShouldAnswer,
     /// Стартовая ping-сессия (§10): ловит битый base_url/ключ до первого юзера.
     Warmup,
-    // Роли контуров M2/M3 — в M1 не вызываются, но уже занесены в контракт схемы.
-    #[allow(dead_code)]
+    // Роли контуров M2/M3 (реестр §6.1: имя роли = ключ метрик llm_calls.role).
     Reaction,
-    #[allow(dead_code)]
     Flavor,
-    #[allow(dead_code)]
     Describe,
-    #[allow(dead_code)]
     Archive,
-    #[allow(dead_code)]
     Reflex,
-    #[allow(dead_code)]
     ParseReminder,
-    #[allow(dead_code)]
     SearchGate,
 }
 

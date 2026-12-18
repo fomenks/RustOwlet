@@ -304,6 +304,39 @@ enum StoreCmd {
         cursor: Option<(i64, i64)>,
         ack: oneshot::Sender<()>,
     },
+    /// Напоминание к созданию (§9.2): ответ — id строки, он же ключ тикера.
+    AddReminder(Box<NewReminder>, oneshot::Sender<i64>),
+    /// Неудачная попытка доставки: attempts+1; `fatal` (юзер заблокировал бота,
+    /// бот не в чате) или переполнение попыток — метка failed_reason навсегда.
+    ReminderFailed { id: i64, fatal: Option<String> },
+    /// Успешная доставка — sent_at (строка перестаёт браться тикером).
+    ReminderSent { id: i64 },
+    /// Персональные инструкции из файла в БД (M3): полная замена набора, чтобы
+    /// они попадали в экспорт; живой текст конвейер читает из файла (hot-reload).
+    SyncInstructions(Vec<(String, String)>),
+}
+
+/// Напоминание к записи (§9.2).
+#[derive(Debug, Clone)]
+pub struct NewReminder {
+    pub chat_id: i64,
+    pub topic_key: String,
+    pub user_id: i64,
+    pub username: Option<String>,
+    pub fire_at: i64,
+    pub text: String,
+}
+
+/// Очередное напоминание из выборки тикера.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReminderRow {
+    pub id: i64,
+    pub chat_id: i64,
+    pub topic_key: String,
+    pub user_id: i64,
+    pub username: Option<String>,
+    pub fire_at: i64,
+    pub text: String,
 }
 
 /// Счётчики «сыч стата» по роли за сутки (§8.3).
@@ -878,6 +911,115 @@ impl Store {
         .await
     }
 
+    // ---------- Напоминания (§9.2) ----------
+
+    /// Записать напоминание; ack — id строки (детерминированный для тестов).
+    pub async fn add_reminder(&self, r: NewReminder) -> Result<i64> {
+        self.send(move |ack| StoreCmd::AddReminder(Box::new(r), ack)).await
+    }
+
+    /// Что пора разносить: без sent/failed, срок наступил, по сроку, ≤limit.
+    /// Просроченные (после рестарта) приходят здесь же первыми (§9.2).
+    pub async fn due_reminders(&self, now: i64, limit: i64) -> Result<Vec<ReminderRow>> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let mut st = read.prepare_cached(
+                "SELECT id, chat_id, topic_key, user_id, username, fire_at, text
+                 FROM reminders
+                 WHERE sent_at IS NULL AND failed_reason IS NULL AND fire_at <= ?1
+                 ORDER BY fire_at LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![now, limit], |r| {
+                Ok(ReminderRow {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    topic_key: r.get(2)?,
+                    user_id: r.get(3)?,
+                    username: r.get(4)?,
+                    fire_at: r.get(5)?,
+                    text: r.get(6)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Доставка состоялась: sent_at.
+    pub async fn reminder_sent(&self, id: i64) {
+        let _ = self.fire(StoreCmd::ReminderSent { id }).await;
+    }
+
+    /// Доставка не удалась: attempts+1; `fatal` — метка сразу (блок юзера/нет чата).
+    pub async fn reminder_failed(&self, id: i64, fatal: Option<String>) {
+        let _ = self.fire(StoreCmd::ReminderFailed { id, fatal }).await;
+    }
+
+    // ---------- Разное (M3) ----------
+
+    /// Отображаемые имена участников чата — пул для «кто из нас»
+    /// (порт storage.js:164-170, где getRandomUser брал ключи chats.users).
+    pub async fn chat_member_names(&self, chat_id: i64) -> Result<Vec<String>> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let mut st = read
+                .prepare_cached("SELECT display_name FROM chat_members WHERE chat_id = ?1")?;
+            let rows = st.query_map(params![chat_id], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Известен ли чат (для алерта «НОВЫЙ КОНТАКТ», порт logic.js:169).
+    pub async fn has_chat(&self, chat_id: i64) -> Result<bool> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let n: i64 = read
+                .query_row("SELECT COUNT(*) FROM chats WHERE chat_id = ?1", params![chat_id], |r| r.get(0))?;
+            Ok(n > 0)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Инструкции из файла в таблицу (полная замена); fire-and-forget —
+    /// источник истины остаётся файл, таблица нужна для экспорта.
+    pub async fn sync_instructions(&self, list: Vec<(String, String)>) {
+        let _ = self.fire(StoreCmd::SyncInstructions(list)).await;
+    }
+
+    /// Instructions из таблицы (отсортированы по username) — для приёмки дампа
+    /// и диагностики «почему Сыч отвечает этому юзеру стихами».
+    pub async fn all_instructions(&self) -> Result<Vec<(String, String)>> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let mut st =
+                read.prepare_cached("SELECT username, text FROM instructions ORDER BY username")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
     /// Штатная остановка: закрываем канал, ждём, пока писатель досушит очередь (данные уже в WAL).
     pub async fn shutdown(&self) {
         self.tx.lock().await.take();
@@ -1156,6 +1298,49 @@ fn apply_cmd(
             done.push(Box::new(move || {
                 let _ = ack.send(());
             }));
+        }
+        StoreCmd::AddReminder(r, ack) => {
+            tx.execute(
+                "INSERT INTO reminders (chat_id, topic_key, user_id, username, fire_at, text, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![r.chat_id, r.topic_key, r.user_id, r.username, r.fire_at, r.text, now_unix()],
+            )?;
+            let id = tx.last_insert_rowid();
+            done.push(Box::new(move || {
+                let _ = ack.send(id);
+            }));
+        }
+        StoreCmd::ReminderSent { id } => {
+            tx.execute(
+                "UPDATE reminders SET sent_at = ?2 WHERE id = ?1",
+                params![id, now_unix()],
+            )?;
+        }
+        StoreCmd::ReminderFailed { id, fatal } => {
+            // Счётчик растёт всегда; фатальная причина (блок юзера, бот не в чате)
+            // или десятая неудача — метка, после которой тикер строку не трогает.
+            tx.execute(
+                "UPDATE reminders
+                 SET attempts = attempts + 1,
+                     failed_reason = CASE
+                         WHEN failed_reason IS NOT NULL THEN failed_reason
+                         WHEN ?2 IS NOT NULL THEN ?2
+                         WHEN attempts + 1 >= 10 THEN 'попытки исчерпаны (10)'
+                         ELSE NULL
+                     END
+                 WHERE id = ?1 AND sent_at IS NULL",
+                params![id, fatal],
+            )?;
+        }
+        StoreCmd::SyncInstructions(list) => {
+            tx.execute("DELETE FROM instructions", [])?;
+            for (username, text) in list {
+                tx.execute(
+                    "INSERT INTO instructions (username, text) VALUES (?1, ?2)
+                     ON CONFLICT(username) DO UPDATE SET text = excluded.text",
+                    params![username, text],
+                )?;
+            }
         }
     }
     Ok(())
@@ -1710,6 +1895,19 @@ mod tests {
             chat_id: Some(7),
             error: None,
         });
+        // M3: напоминание и спец-инструкция — тоже должны пережить дамп.
+        store
+            .add_reminder(NewReminder {
+                chat_id: 7,
+                topic_key: "42".into(),
+                user_id: 42,
+                username: Some("@vasya".into()),
+                fire_at: 1_800_000_000,
+                text: "полить кот".into(),
+            })
+            .await
+            .unwrap();
+        store.sync_instructions(vec![("vasya".into(), "Отвечай стихами.".into())]).await;
         // FIFO-писатель + ack этой команды гарантирует, что llm_calls уже в базе.
         store
             .append_bot_reply(7, "general", Some(55), "ответ для дампа")
@@ -1792,6 +1990,21 @@ mod tests {
                 1_700_000_000,
             )
             .await;
+        // M3: напоминание и спец-инструкция — тоже должны пережить дамп.
+        store
+            .add_reminder(NewReminder {
+                chat_id: 7,
+                topic_key: "42".into(),
+                user_id: 42,
+                username: Some("@vasya".into()),
+                fire_at: 1_800_000_000,
+                text: "полить кот".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .sync_instructions(vec![("vasya".into(), "Отвечай стихами.".into())])
+            .await;
         // ack этой записи — синхронизация с писателем перед дампом.
         store.append_bot_reply(7, "general", Some(9), "тук").await.unwrap();
 
@@ -1814,6 +2027,16 @@ mod tests {
         let cached = restored.search_cache_row("курс доллара").await.unwrap().expect("кэш в дампе");
         assert_eq!(cached.1, "ddg");
         assert!(cached.0.contains("cbr.ru"));
+        // M3: напоминание (с топиком и адресатом) и инструкция доехали до новой базы.
+        let due = restored.due_reminders(2_000_000_000, 10).await.unwrap();
+        assert_eq!(due.len(), 1, "напоминание в дампе");
+        assert_eq!((due[0].chat_id, due[0].topic_key.as_str(), due[0].text.as_str()), (7, "42", "полить кот"));
+        assert_eq!(due[0].username.as_deref(), Some("@vasya"));
+        assert_eq!(
+            restored.all_instructions().await.unwrap(),
+            vec![("vasya".to_string(), "Отвечай стихами.".to_string())],
+            "инструкции в дампе"
+        );
         restored.shutdown().await;
         store.shutdown().await;
         std::fs::remove_dir_all(dir).ok();
