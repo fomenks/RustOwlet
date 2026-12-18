@@ -1,0 +1,10 @@
+# Артефакты сборки Rust
+/target/
+
+# Секреты и локальные настройки
+.env
+
+
+# Added by cargo
+
+/target
