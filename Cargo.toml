@@ -23,6 +23,7 @@ rusqlite_migration = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 fancy-regex = "0.21"
+scraper = "0.29"
 chrono = "0.4"
 chrono-tz = "0.10"
 rand = "0.9"
