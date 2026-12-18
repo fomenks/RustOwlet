@@ -4,6 +4,9 @@
 # Секреты и локальные настройки
 .env
 
+# База данных и рабочие файлы (SYCH_DB_PATH по умолчанию data/sych.db)
+/data/
+
 
 # Added by cargo
 

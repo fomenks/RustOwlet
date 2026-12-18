@@ -1,0 +1,180 @@
+//! Конфигурация: `.env` через dotenvy, валидация стартового комплекта (архитектура §10).
+//! Fail-fast: отсутствующие обязательные переменные или битые значения — ошибка старта.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use anyhow::{Context, bail};
+use chrono_tz::Tz;
+
+/// Дефолтная таблица IPv4-пинов (архитектура §2.4): у api.telegram.org DNS отдаёт
+/// только AAAA, IPv6-маршрута на хосте нет — без пина запросы весят.
+pub const DEFAULT_IP_PINS: &str = "api.telegram.org=149.154.167.220;ru.wikipedia.org=185.15.59.224";
+
+/// Уровень `reasoning_effort` для LLM-вызовов (протокол §1b/В.3: "none" обнуляет reasoning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    None,
+    Low,
+    Medium,
+}
+
+impl Effort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::None => "none",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+        }
+    }
+}
+
+impl FromStr for Effort {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Effort::None),
+            "low" => Ok(Effort::Low),
+            "medium" => Ok(Effort::Medium),
+            other => Err(format!("ожидался none|low|medium, получено «{other}»")),
+        }
+    }
+}
+
+/// Итоговый конфиг процесса. Обязательные поля — как таблица §10.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub telegram_token: String,
+    pub openai_base_url: String,
+    /// Пул ключей: OPENAI_API_KEY + OPENAI_API_KEY_2..N (round-robin при 429).
+    pub openai_api_keys: Vec<String>,
+    pub llm_model: String,
+    /// Опционален: без него админ-фичи (security, /restart, алерты) выключены — warn в лог.
+    pub admin_user_id: Option<i64>,
+    /// Одна TZ на всё: время в промпты, «завтра» в parseReminder, сутки в llm_calls.day.
+    pub tz: Tz,
+    /// SYCH_IP_PINS — «host=ip[,ip][;…]»; пустая строка означает «без пинов».
+    pub ip_pins: String,
+    pub db_path: PathBuf,
+    pub effort_answer: Effort,
+    /// Knob для батча «Архивариус» (M2); в M1 только читается из env.
+    #[allow(dead_code)]
+    pub effort_archive: Effort,
+    /// Вероятность добровольного вмешательства в разговор (карта §1.3, 1%).
+    pub p_prob: f64,
+    /// Вероятность эмодзи-реакции (7%); ветка появится в M3.
+    #[allow(dead_code)]
+    pub p_react: f64,
+    /// Размер ленты чата, которую храним и читаем из messages (ring-30 у Сыча).
+    pub context_size: usize,
+    /// Порог батча «Архивариуса» (20 сообщений); M2.
+    #[allow(dead_code)]
+    pub buffer_size: usize,
+    /// Лимит скачивания медиа через getFile (20 МБ — потолок Telegram).
+    #[allow(dead_code)]
+    pub max_media_mb: u32,
+    /// Allowlist доменов для картинок по URL (SSRF-политика); M2.
+    #[allow(dead_code)]
+    pub search_domains_allow: String,
+}
+
+fn get_str(name: &str) -> anyhow::Result<String> {
+    let v = std::env::var(name).unwrap_or_default();
+    let v = v.trim().to_string();
+    if v.is_empty() {
+        bail!("переменная {name} обязательна и не может быть пустой (см. .env.example)");
+    }
+    Ok(v)
+}
+
+fn get_opt_str(name: &str, default: &str) -> String {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => default.to_string(),
+    }
+}
+
+fn get_parsed<T: FromStr>(name: &str, default: T, what: &str) -> anyhow::Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    let raw = get_opt_str(name, "");
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    raw.parse::<T>()
+        .map_err(|e| anyhow::anyhow!("{name}: некорректное значение «{raw}» ({what}): {e}"))
+}
+
+impl Config {
+    /// Читает окружение (dotenv уже выполнен в main) и валидирует его до старта поллинга.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let base_url = get_str("OPENAI_BASE_URL")?;
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            bail!("OPENAI_BASE_URL должен начинаться с http(s)://, получено «{base_url}»");
+        }
+
+        // Пул ключей: пока идут OPENAI_API_KEY_2, _3… — собираем (порт идеи config.js:5-13).
+        let mut keys = vec![get_str("OPENAI_API_KEY")?];
+        let mut i = 2;
+        while let Ok(k) = std::env::var(format!("OPENAI_API_KEY_{i}")) {
+            let k = k.trim().to_string();
+            if k.is_empty() {
+                break;
+            }
+            keys.push(k);
+            i += 1;
+        }
+
+        let tz = match std::env::var("SYCH_TZ") {
+            Ok(v) if !v.trim().is_empty() => Tz::from_str(v.trim())
+                .map_err(|e| anyhow::anyhow!("SYCH_TZ: неизвестная зона «{v}»: {e}"))?,
+            _ => chrono_tz::Europe::Moscow,
+        };
+
+        let p_prob = get_parsed("SYCH_P_PROB", 0.01, "0..1")?;
+        let p_react = get_parsed("SYCH_P_REACT", 0.07, "0..1")?;
+        if !(0.0..=1.0).contains(&p_prob) || !(0.0..=1.0).contains(&p_react) {
+            bail!("SYCH_P_PROB и SYCH_P_REACT должны лежать в 0..=1");
+        }
+
+        let admin_user_id = match std::env::var("ADMIN_USER_ID") {
+            Ok(v) if !v.trim().is_empty() => Some(v.trim().parse::<i64>().with_context(
+                || "ADMIN_USER_ID должен быть числом (Telegram user id)",
+            )?),
+            _ => None,
+        };
+
+        Ok(Self {
+            telegram_token: get_str("TELEGRAM_BOT_TOKEN")?,
+            openai_base_url: base_url.trim_end_matches('/').to_string(),
+            openai_api_keys: keys,
+            llm_model: get_str("LLM_MODEL")?,
+            admin_user_id,
+            tz,
+            ip_pins: get_opt_str("SYCH_IP_PINS", DEFAULT_IP_PINS),
+            db_path: PathBuf::from(get_opt_str("SYCH_DB_PATH", "data/sych.db")),
+            effort_answer: get_parsed("SYCH_EFFORT_ANSWER", Effort::None, "none|low|medium")?,
+            effort_archive: get_parsed("SYCH_EFFORT_ARCHIVE", Effort::Low, "none|low|medium")?,
+            p_prob,
+            p_react,
+            context_size: get_parsed("SYCH_CONTEXT_SIZE", 30usize, ">0")?,
+            buffer_size: get_parsed("SYCH_BUFFER_SIZE", 20usize, ">0")?,
+            max_media_mb: get_parsed("SYCH_MAX_MEDIA_MB", 20u32, ">0")?,
+            search_domains_allow: get_opt_str("SYCH_SEARCH_DOMAINS_ALLOW", ""),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_parses_known_values() {
+        assert_eq!("none".parse::<Effort>().unwrap().as_str(), "none");
+        assert_eq!("LOW".parse::<Effort>().unwrap().as_str(), "low");
+        assert_eq!(" medium ".parse::<Effort>().unwrap().as_str(), "medium");
+        assert!("ultra".parse::<Effort>().is_err());
+    }
+}

@@ -1,0 +1,357 @@
+//! Обёртка над teloxide-ботом (§3): кэш getMe, trait отправки (мок в тестах),
+//! markdown-нормализация и чанкование — порт `logic.js:653-724`, typing-heartbeat
+//! 4 с / аварийный стоп 20 с — порт `logic.js:124-160`.
+
+pub mod security;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use teloxide::payloads::{SendChatActionSetters, SendMessageSetters};
+use teloxide::prelude::Requester;
+use teloxide::types::{
+    ChatAction, ChatId, LinkPreviewOptions, MessageId, ParseMode, ReplyParameters, ThreadId,
+};
+use teloxide::Bot;
+use tokio::task::JoinHandle;
+
+use fancy_regex::Regex;
+
+/// Сообщение «наружу»: чат, опциональные топик и реплай, markdown по желанию.
+#[derive(Debug, Clone)]
+pub struct OutMsg {
+    pub chat_id: i64,
+    pub thread: Option<i32>,
+    pub reply_to: Option<i64>,
+    pub text: String,
+    pub markdown: bool,
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// Абстракция отправки: боевая реализация — teloxide, в интеграционных тестах —
+/// накопитель сообщений. `send` возвращает message id доставленного сообщения
+/// (для записи ответа бота в ленту). `self: Arc<Self>` — объектная безопасность
+/// без внешних крейтов.
+pub trait TgSender: Send + Sync {
+    fn send(self: Arc<Self>, m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>>;
+    fn typing(self: Arc<Self>, chat_id: i64, thread: Option<i32>) -> BoxFuture<()>;
+}
+
+/// Бот + кэшированный профиль из getMe. botId у Сыча брался из префикса токена
+/// (config.js:20); здесь честнее — берём его у самого Telegram на старте.
+pub struct Tg {
+    pub bot: Bot,
+    pub me: teloxide::types::User,
+}
+
+/// Боевая реализация TgSender.
+pub struct TgSenderImpl {
+    pub bot: Bot,
+}
+
+impl TgSender for TgSenderImpl {
+    // teloxide считает Markdown deprecated (рекомендует V2), но Сыч годами жил именно
+    // на legacy-Markdown с raw-fallback — сохраняем поведение, а не совет компилятора.
+    #[allow(deprecated)]
+    fn send(self: Arc<Self>, m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>> {
+        Box::pin(async move {
+            let mut req = self.bot.send_message(ChatId(m.chat_id), m.text.clone());
+            if m.markdown {
+                req = req.parse_mode(ParseMode::Markdown);
+            }
+            if let Some(t) = m.thread {
+                req = req.message_thread_id(ThreadId(MessageId(t)));
+            }
+            if let Some(r) = m.reply_to {
+                req = req.reply_parameters(ReplyParameters::new(MessageId(r as i32)));
+            }
+            // Отключаем авто-превью ссылок — у Сыча disable_web_page_preview: true.
+            req = req.link_preview_options(LinkPreviewOptions {
+                is_disabled: true,
+                url: None,
+                prefer_small_media: false,
+                prefer_large_media: false,
+                show_above_text: false,
+            });
+            match req.await {
+                Ok(sent) => Ok(Some(sent.id.0 as i64)),
+                Err(e) => Err(anyhow::Error::new(e).context("sendMessage не ушёл")),
+            }
+        })
+    }
+
+    fn typing(self: Arc<Self>, chat_id: i64, thread: Option<i32>) -> BoxFuture<()> {
+        Box::pin(async move {
+            let mut req = self
+                .bot
+                .send_chat_action(ChatId(chat_id), ChatAction::Typing);
+            if let Some(t) = thread {
+                req = req.message_thread_id(ThreadId(MessageId(t)));
+            }
+            // Ошибку глотаем: heartbeat — косметика (как .catch(() => {}) у Сыча).
+            let _ = req.await;
+        })
+    }
+}
+
+// ---------- Markdown-нормализация ----------
+
+/// Порт форматирования logic.js:659-679: заголовки `# …` → `*ЗАГОЛОВОК*`,
+/// `**…**`/`__…__` → `*…*`, списки `*`/`-` → `•`, схлопывание 3+ переводов строк.
+/// MarkdownV2 не берём: LLM ломает балансировку, у Сыча тот же worked-around
+/// с аварийной отправкой без parse_mode.
+pub fn normalize_markdown(src: &str) -> String {
+    static CACHE: std::sync::OnceLock<[Regex; 5]> = std::sync::OnceLock::new();
+    let [re_head, re_bold, re_under, re_bullets, re_blanks] =
+        CACHE.get_or_init(|| {
+            [
+                Regex::new(r"(?m)^#{1,6}[ \t]*(.+?)[ \t]*$").unwrap(),
+                Regex::new(r"\*\*([\s\S]+?)\*\*").unwrap(),
+                Regex::new(r"__([\s\S]+?)__").unwrap(),
+                Regex::new(r"(?m)^([ \t]*)[*\-][ \t]+").unwrap(),
+                Regex::new(r"\n{3,}").unwrap(),
+            ]
+        });
+
+    let out = re_head
+        .replace_all(src, |c: &fancy_regex::Captures<'_, str>| {
+            format!("\n*{}*", c[1].to_uppercase())
+        })
+        .to_string();
+    let out = re_bold.replace_all(&out, "*$1*").to_string();
+    let out = re_under.replace_all(&out, "*$1*").to_string();
+    let out = re_bullets.replace_all(&out, "$1• ").to_string();
+    re_blanks.replace_all(&out, "\n\n").to_string()
+}
+
+/// Лимит антиспам-обрезки и хвост — дословно logic.js:686-688.
+pub const TOTAL_LIMIT: usize = 8500;
+pub const CHUNK_LIMIT: usize = 4000;
+
+/// Обрезка длинного ответа с фирменным хвостом «я устал».
+pub fn cap_total(text: &str) -> String {
+    if text.chars().count() <= TOTAL_LIMIT {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(TOTAL_LIMIT).collect();
+    format!("{head}\n\n...[обсуждение слишком длинное, я устал]...")
+}
+
+/// Жёсткая нарезка по ≤4000 символов — порт `match(/[\s\S]{1,4000}/g)`
+/// (жёстко по символам, как в JS; UTF-8 границы не рвём — итератор по chars).
+pub fn chunk_chars(text: &str, limit: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if current.chars().count() >= limit {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Отправка ответа: нормализация → обрезка → чанки с Markdown; при любой ошибке
+/// API — аварийный повтор СЫРЫМ текстом (оригиналом) без parse_mode
+/// (logic.js:708-724). Возвращает id последнего доставленного сообщения.
+pub async fn send_chunked(
+    tg: &Arc<dyn TgSender>,
+    chat_id: i64,
+    thread: Option<i32>,
+    reply_to: Option<i64>,
+    raw: &str,
+) -> anyhow::Result<Option<i64>> {
+    let formatted = cap_total(&normalize_markdown(raw));
+    let mut last_id = None;
+    let mut failed: Option<anyhow::Error> = None;
+    for chunk in chunk_chars(&formatted, CHUNK_LIMIT) {
+        let r = tg
+            .clone()
+            .send(OutMsg {
+                chat_id,
+                thread,
+                reply_to,
+                text: chunk,
+                markdown: true,
+            })
+            .await;
+        match r {
+            Ok(id) => last_id = id.or(last_id),
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = failed {
+        tracing::warn!("Markdown-отправка не прошла ({e:#}), дублирую сырым текстом");
+        let mut last_raw = None;
+        for chunk in chunk_chars(raw, CHUNK_LIMIT) {
+            match tg
+                .clone()
+                .send(OutMsg {
+                    chat_id,
+                    thread,
+                    reply_to,
+                    text: chunk,
+                    markdown: false,
+                })
+                .await
+            {
+                Ok(id) => last_raw = id.or(last_raw),
+                Err(e2) => {
+                    // FATAL SEND ERROR: даже аварийная не ушла — лог, не паника (порт).
+                    tracing::error!("и сырая отправка сдохла: {e2:#}");
+                    break;
+                }
+            }
+        }
+        return Ok(last_raw);
+    }
+    Ok(last_id)
+}
+
+// ---------- Typing-heartbeat ----------
+
+/// Индикатор «печатает»: первый сигнал сразу, далее каждые 4 с, аварийный стоп
+/// через 20 с (порт logic.js:139-160). Остановка — `stop()` или `Drop`.
+pub struct TypingGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TypingGuard {
+    pub fn start(tg: Arc<dyn TgSender>, chat_id: i64, thread: Option<i32>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_task = stop.clone();
+        let handle = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(20);
+            tg.clone().typing(chat_id, thread).await; // первый — сразу
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(4));
+            interval.tick().await; // первый tick мгновенный — пропускаем
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if stop_task.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        tg.clone().typing(chat_id, thread).await;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        // «ПРЕДОХРАНИТЕЛЬ»: дольше 20 с печатать не должны.
+                        tracing::debug!("typing safety: принудительная остановка в {chat_id}");
+                        break;
+                    }
+                }
+            }
+        });
+        Self { stop, handle: Some(handle) }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for TypingGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_normalization_ports_sych_rules() {
+        // Заголовки → *ВЕРХНИМ*, ** → *, __ → *, списки → •, пустые строки → одна.
+        let src = "## Заголовок\n**жирный** и __подчёркнутый__\n* пункт один\n- пункт два\n\n\n\nхвост";
+        let out = normalize_markdown(src);
+        assert!(out.contains("*ЗАГОЛОВОК*"), "{out}");
+        assert!(out.contains("*жирный*"));
+        assert!(!out.contains("**жирный**"));
+        assert!(out.contains("*подчёркнутый*"));
+        assert!(out.contains("• пункт один"));
+        assert!(out.contains("• пункт два"));
+        assert!(!out.contains("\n\n\n"));
+        // Многострочный жирный: [\s\S]+? как в JS.
+        assert_eq!(normalize_markdown("**раз\nдва**"), "*раз\nдва*");
+    }
+
+    #[test]
+    fn total_cap_appends_tired_tail() {
+        let long = "а".repeat(9000);
+        let capped = cap_total(&long);
+        assert!(capped.chars().count() > TOTAL_LIMIT);
+        assert!(capped.ends_with("я устал]..."));
+        assert_eq!(cap_total("коротко"), "коротко");
+    }
+
+    #[test]
+    fn chunking_hard_split_like_js() {
+        let text = "б".repeat(9500);
+        let chunks = chunk_chars(&text, CHUNK_LIMIT);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].chars().count(), 4000);
+        assert_eq!(chunks[2].chars().count(), 1500);
+        assert_eq!(chunk_chars("", 10), Vec::<String>::new());
+        // UTF-8 режется по символам, а не байтам — битых границ нет.
+        let cyr = "ю".repeat(10);
+        let ch = chunk_chars(&cyr, 3);
+        assert_eq!(
+            ch.iter().map(|c| c.chars().count()).collect::<Vec<_>>(),
+            vec![3, 3, 3, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_chunked_falls_back_to_raw() {
+        use tokio::sync::Mutex;
+        struct FlakyMarkdown {
+            attempts: Mutex<usize>,
+            log: Mutex<Vec<OutMsg>>,
+        }
+        impl TgSender for FlakyMarkdown {
+            fn send(self: Arc<Self>, m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>> {
+                Box::pin(async move {
+                    let mut a = self.attempts.lock().await;
+                    *a += 1;
+                    let n = *a;
+                    self.log.lock().await.push(m);
+                    if n == 1 {
+                        Err(anyhow::anyhow!("400 can't parse entities"))
+                    } else {
+                        Ok(Some(n as i64))
+                    }
+                })
+            }
+            fn typing(self: Arc<Self>, _: i64, _: Option<i32>) -> BoxFuture<()> {
+                Box::pin(async {})
+            }
+        }
+        let flaky = Arc::new(FlakyMarkdown {
+            attempts: Mutex::new(0),
+            log: Mutex::new(Vec::new()),
+        });
+        let tg: Arc<dyn TgSender> = flaky.clone();
+        let id = send_chunked(&tg, 1, None, Some(9), "**привет** мир")
+            .await
+            .unwrap();
+        assert!(id.is_some());
+        let log = flaky.log.lock().await;
+        assert_eq!(log.len(), 2, "сначала markdown-попытка, затем сырой повтор");
+        assert!(log[0].markdown, "первый заход — с Markdown");
+        assert!(!log[1].markdown, "второй заход — без parse_mode");
+        assert_eq!(log[1].text, "**привет** мир", "сырой вариант — оригинал без нормализации");
+    }
+}

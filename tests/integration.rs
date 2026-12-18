@@ -1,0 +1,526 @@
+//! Интеграционные тесты М1 (приёмка §12): синтетические Telegram-апдейты проходят
+//! весь конвейер (`pipeline::process_message`) с мок-LLM и мок-отправителем на
+//! настоящей SQLite. Проверяются порядок узлов, гейты и стойкость к рестарту.
+
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use serde_json::json;
+use teloxide::types::Message;
+
+use sych_rs::config::{Config, Effort};
+use sych_rs::llm::{AskFuture, ChatOutcome, ChatRequest, Llm, Role};
+use sych_rs::pipeline::{self, Ctx};
+use sych_rs::store::{LlmCallLog, Store};
+use sych_rs::tg::{OutMsg, TgSender};
+
+const BOT_ID: i64 = 999;
+
+// ---------- Мок LLM ----------
+
+/// Отдаёт по роли следующий ответ из сценария; очередь пуста — повторяет последний.
+struct MockLlm {
+    script: Mutex<HashMap<String, VecDeque<String>>>,
+    asked: Mutex<Vec<ChatRequest>>,
+}
+
+impl MockLlm {
+    fn new(pairs: &[(&str, &[&str])]) -> Arc<Self> {
+        let mut m = HashMap::new();
+        for (role, answers) in pairs {
+            m.insert(
+                role.to_string(),
+                answers.iter().map(|s| s.to_string()).collect(),
+            );
+        }
+        Arc::new(Self {
+            script: Mutex::new(m),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn count_asked(&self, role: &str) -> usize {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.role.as_str() == role)
+            .count()
+    }
+}
+
+impl Llm for MockLlm {
+    fn ask(self: Arc<Self>, req: ChatRequest) -> AskFuture {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(req.clone());
+            let key = req.role.as_str().to_string();
+            let mut script = self.script.lock().unwrap();
+            let q = script.entry(key).or_default();
+            let text = if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else if let Some(last) = q.front() {
+                last.clone()
+            } else {
+                "МОЛЧУ".to_string()
+            };
+            Ok(ChatOutcome {
+                text,
+                finish_reason: Some("stop".into()),
+            })
+        })
+    }
+}
+
+// ---------- Мок отправителя ----------
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+
+/// Накопитель исходящих сообщений + счётчик typing-сердцебиений.
+struct MockTg {
+    sent: Mutex<Vec<OutMsg>>,
+    typing_calls: AtomicUsize,
+    next_id: AtomicI64,
+}
+
+impl MockTg {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sent: Mutex::new(Vec::new()),
+            typing_calls: AtomicUsize::new(0),
+            next_id: AtomicI64::new(5000),
+        })
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.sent.lock().unwrap().iter().map(|m| m.text.clone()).collect()
+    }
+}
+
+impl TgSender for MockTg {
+    fn send(self: Arc<Self>, m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push(m);
+            Ok(Some(self.next_id.fetch_add(1, Ordering::SeqCst)))
+        })
+    }
+
+    fn typing(self: Arc<Self>, _chat_id: i64, _thread: Option<i32>) -> BoxFuture<()> {
+        Box::pin(async move {
+            self.typing_calls.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+}
+
+// ---------- Синтетические апдейты ----------
+
+/// Message из «сырого» telegram JSON — ровно то, что teloxide получит от long-poll.
+fn msg(v: serde_json::Value) -> Message {
+    serde_json::from_value(v).expect("синтетическое сообщение должно парситься teloxide-типами")
+}
+
+fn user(id: i64) -> serde_json::Value {
+    json!({"id": id, "is_bot": false, "first_name": "Иван", "username": "ivan"})
+}
+
+fn chat_group() -> serde_json::Value {
+    json!({"id": -1001, "type": "group", "title": "Тестовый чат"})
+}
+
+/// Обычное текстовое сообщение в группу от Ивана, «сейчас».
+fn text_msg(message_id: i64, text: &str) -> Message {
+    msg(json!({
+        "message_id": message_id,
+        "date": Utc::now().timestamp(),
+        "chat": chat_group(),
+        "from": user(7),
+        "text": text,
+    }))
+}
+
+/// Голосовое сообщение (в M1 — только заглушка).
+fn voice_msg(message_id: i64) -> Message {
+    msg(json!({
+        "message_id": message_id,
+        "date": Utc::now().timestamp(),
+        "chat": chat_group(),
+        "from": user(7),
+        // teloxide-core 0.13 требует mime_type у Voice (Option+serde(with) без
+        // default — крейт делает поле обязательным), см. docs/03-otkloneniya.md.
+        "voice": {"file_id": "v1", "file_unique_id": "uv1", "duration": 3, "mime_type": "audio/ogg"},
+    }))
+}
+
+/// Реплай на сообщение бота — обращение без триггер-слова.
+fn reply_to_bot_msg(message_id: i64, text: &str) -> Message {
+    msg(json!({
+        "message_id": message_id,
+        "date": Utc::now().timestamp(),
+        "chat": chat_group(),
+        "from": user(7),
+        "reply_to_message": {
+            "message_id": 100,
+            "date": Utc::now().timestamp(),
+            "chat": chat_group(),
+            "from": {"id": BOT_ID, "is_bot": true, "first_name": "Сыч", "username": "sych_test_bot"},
+            "text": "предыдущий ответ Сыча",
+        },
+        "text": text,
+    }))
+}
+
+// ---------- Сборка контекста ----------
+
+fn test_config(path: PathBuf, p_prob: f64) -> Config {
+    Config {
+        telegram_token: "999:TEST".into(),
+        openai_base_url: "http://127.0.0.1:1/v1".into(),
+        openai_api_keys: vec!["k".into()],
+        llm_model: "test-model".into(),
+        admin_user_id: None,
+        tz: chrono_tz::Europe::Moscow,
+        ip_pins: String::new(),
+        db_path: path,
+        effort_answer: Effort::None,
+        effort_archive: Effort::Low,
+        p_prob,
+        p_react: 0.0,
+        context_size: 30,
+        buffer_size: 20,
+        max_media_mb: 20,
+        search_domains_allow: String::new(),
+    }
+}
+
+fn db_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("sych-it-{}-{}.db", tag, std::process::id()))
+}
+
+async fn mk_ctx(tag: &str, p_prob: f64, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> Arc<Ctx> {
+    let path = db_path(tag);
+    let _ = std::fs::remove_file(&path);
+    // Замок <db>.lock от предыдущего упавшего прогона теста тоже снимаем.
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(&lock_os));
+    let store = Store::open(&path, chrono_tz::Europe::Moscow)
+        .await
+        .expect("открыть временную БД");
+    Arc::new(Ctx {
+        cfg: Arc::new(test_config(path, p_prob)),
+        store,
+        llm,
+        tg,
+        bot_user_id: BOT_ID,
+    })
+}
+
+// ---------- Сценарии приёмки ----------
+
+/// §12: повторный update того же сообщения не порождает второй ответ.
+#[tokio::test]
+async fn dedup_second_update_ignored() {
+    let llm = MockLlm::new(&[("answer", &["ок"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("dedup", 0.0, llm.clone(), tg.clone()).await;
+
+    let m = text_msg(1, "сыч привет");
+    pipeline::process_message(ctx.clone(), m.clone()).await;
+    pipeline::process_message(ctx.clone(), m).await;
+
+    assert_eq!(tg.texts(), vec!["ок"], "второй update обязан проглотиться");
+    assert_eq!(llm.count_asked("answer"), 1);
+    ctx.store.shutdown().await;
+}
+
+/// Сообщения старше 2 минут не попадают ни в ответ, ни в ленту (§5 шаг 1).
+#[tokio::test]
+async fn stale_message_dropped_before_ingest() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("stale", 0.0, llm.clone(), tg.clone()).await;
+
+    let old = msg(json!({
+        "message_id": 42,
+        "date": Utc::now().timestamp() - 300,
+        "chat": chat_group(),
+        "from": user(7),
+        "text": "сыч привет",
+    }));
+    pipeline::process_message(ctx.clone(), old).await;
+
+    assert!(tg.sent.lock().unwrap().is_empty());
+    assert_eq!(ctx.store.message_count(Some(-1001)).await.unwrap(), 0);
+    ctx.store.shutdown().await;
+}
+
+/// /mute глушит всё, кроме команд; повторный /mute возвращает к жизни (§5 шаг 14).
+#[tokio::test]
+async fn mute_blocks_answers_but_not_commands() {
+    let llm = MockLlm::new(&[("answer", &["жив"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("mute", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "/mute")).await;
+    assert!(tg.texts()[0].contains("молчу"), "первый /mute — «Окей молчу»");
+
+    // Замученный топик: обращение игнорируется, но сообщение сохраняется в ленту.
+    pipeline::process_message(ctx.clone(), text_msg(2, "сыч привет")).await;
+    assert_eq!(tg.texts().len(), 1, "в муте отвечать нельзя");
+    assert_eq!(ctx.store.message_count(Some(-1001)).await.unwrap(), 2);
+
+    // Незнакомая slash-строка в муте — тоже игнор (она не команда, но мут сильнее).
+    pipeline::process_message(ctx.clone(), text_msg(3, "/не_команда сыч")).await;
+    assert_eq!(tg.texts().len(), 1);
+
+    pipeline::process_message(ctx.clone(), text_msg(4, "/mute")).await;
+    assert_eq!(tg.texts().len(), 2);
+    assert!(tg.texts()[1].contains("Я тут"));
+
+    pipeline::process_message(ctx.clone(), text_msg(5, "сыч привет")).await;
+    assert_eq!(tg.texts().len(), 3);
+    assert_eq!(tg.texts()[2], "жив");
+    ctx.store.shutdown().await;
+}
+
+/// /reset обнуляет ленту чата (§5 команды).
+#[tokio::test]
+async fn reset_clears_history() {
+    let llm = MockLlm::new(&[("answer", &["помню"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("reset", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч привет")).await;
+    assert_eq!(ctx.store.message_count(Some(-1001)).await.unwrap(), 2); // юзер + Сыч
+
+    pipeline::process_message(ctx.clone(), text_msg(2, "/reset")).await;
+    assert_eq!(ctx.store.message_count(Some(-1001)).await.unwrap(), 0);
+    assert!(tg.texts().last().unwrap().contains("забыл"));
+    ctx.store.shutdown().await;
+}
+
+/// «сыч стата» — точная строка: отчёт по llm_calls за сегодня (§8.3), без LLM-вызова.
+#[tokio::test]
+async fn stats_report_from_llm_calls() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("stata", 0.0, llm.clone(), tg.clone()).await;
+
+    let log = |role: &str, ok: bool| LlmCallLog {
+        role: role.into(),
+        model: "test-model".into(),
+        key_idx: 0,
+        ok,
+        http_status: None,
+        finish_reason: None,
+        prompt_tokens: Some(100),
+        completion_tokens: Some(20),
+        reasoning_tokens: None,
+        latency_ms: Some(900),
+        chat_id: Some(-1001),
+        error: None,
+    };
+    ctx.store.log_llm_call(log("answer", true));
+    ctx.store.log_llm_call(log("answer", false));
+    ctx.store.log_llm_call(log("should_answer", true));
+
+    // Репорт читается после ingest этого же сообщения: единый FIFO-писатель
+    // гарантирует, что все три llm_calls уже закоммичены к моменту запроса статистики.
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч стата")).await;
+    let report = tg.texts().pop().unwrap();
+    assert!(report.contains("answer"), "{report}");
+    assert!(report.contains("should_answer"), "{report}");
+    assert!(
+        report.contains("🟢1 🔴1") || (report.contains("🟢1") && report.contains("🔴1")),
+        "{report}"
+    );
+    assert_eq!(llm.count_asked("answer"), 0, "стата не дёргает LLM");
+
+    // «сыч статистика» — тот же точный триггер, а «просто стата» — нет.
+    pipeline::process_message(ctx.clone(), text_msg(2, "Сыч Статистика")).await;
+    assert_eq!(tg.texts().len(), 2);
+    pipeline::process_message(ctx.clone(), text_msg(3, "стата")).await;
+    assert_eq!(tg.texts().len(), 2);
+    ctx.store.shutdown().await;
+}
+
+/// Жребий p_prob=1 + YES/NO-гейт «YES» — спонтанно влезаем в разговор (§5 20-21).
+#[tokio::test]
+async fn gate_yes_answers() {
+    let llm = MockLlm::new(&[
+        ("should_answer", &["YES"]),
+        ("answer", &["влез в разговор"]),
+    ]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("gate-yes", 1.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "привет как жизнь")).await;
+    assert_eq!(tg.texts(), vec!["влез в разговор"]);
+    assert_eq!(llm.count_asked("should_answer"), 1);
+    // Спонтанный ответ тоже реплаем на сообщение — как Сыч (reply_parameters).
+    assert_eq!(tg.sent.lock().unwrap()[0].reply_to, Some(1));
+    ctx.store.shutdown().await;
+}
+
+/// Тот же гейт с NO — полная тишина.
+#[tokio::test]
+async fn gate_no_stays_silent() {
+    let llm = MockLlm::new(&[("should_answer", &["NO"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("gate-no", 1.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "привет как жизнь")).await;
+    assert!(tg.sent.lock().unwrap().is_empty());
+    assert_eq!(llm.count_asked("answer"), 0);
+    ctx.store.shutdown().await;
+}
+
+/// p_prob = 0 — жребий не играется, гейт не дёргается вовсе; короткие фразы — тоже.
+#[tokio::test]
+async fn zero_probability_skips_gate() {
+    let llm = MockLlm::new(&[("should_answer", &["YES"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("p0", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "привет как жизнь")).await;
+    assert!(tg.sent.lock().unwrap().is_empty());
+    assert_eq!(llm.count_asked("should_answer"), 0);
+
+    // Даже при p=1 короткое (<10 символов) сообщение не проходит порог длины.
+    let tg2 = MockTg::new();
+    let ctx2 = mk_ctx("p0-short", 1.0, llm.clone(), tg2.clone()).await;
+    pipeline::process_message(ctx2.clone(), text_msg(1, "ясно")).await;
+    assert!(tg2.sent.lock().unwrap().is_empty());
+    assert_eq!(llm.count_asked("should_answer"), 0);
+
+    ctx.store.shutdown().await;
+    ctx2.store.shutdown().await;
+}
+
+/// Ответ длиннее 4000 символов режется на чанки (порт чанкования Сыча).
+#[tokio::test]
+async fn long_answer_is_chunked() {
+    let long = "ы".repeat(4500);
+    let llm = MockLlm::new(&[("answer", &[&long])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("chunk", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч расскажи долго")).await;
+    let (n_chunks, sizes, joined_len) = {
+        let sent = tg.sent.lock().unwrap();
+        (
+            sent.len(),
+            sent.iter().map(|m| m.text.chars().count()).collect::<Vec<_>>(),
+            sent.iter().map(|m| m.text.chars().count()).sum::<usize>(),
+        )
+    };
+    assert_eq!(n_chunks, 2, "4500 символов — два чанка");
+    assert!(sizes.iter().all(|&n| n <= 4000));
+    assert_eq!(joined_len, 4500);
+    ctx.store.shutdown().await;
+}
+
+/// Реплай на сообщение бота — обращение без триггер-слова (паритет с Сычом).
+#[tokio::test]
+async fn reply_to_bot_counts_as_direct() {
+    let llm = MockLlm::new(&[("answer", &["отвечаю на реплай"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("repl", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), reply_to_bot_msg(2, "а подробнее?")).await;
+    assert_eq!(tg.texts(), vec!["отвечаю на реплай"]);
+    assert_eq!(llm.count_asked("should_answer"), 0, "реплай минует гейт");
+    assert!(tg.typing_calls.load(Ordering::SeqCst) >= 1, "обращение печатает");
+    ctx.store.shutdown().await;
+}
+
+/// Войс отвечает persona-заглушкой даже в замученном топике — порядок как у Сыча
+/// (logic.js:241-290 до проверки мута).
+#[tokio::test]
+async fn voice_stub_replies_even_when_muted() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("voice", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "/mute")).await;
+    pipeline::process_message(ctx.clone(), voice_msg(2)).await;
+
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 2, "на войс отвечаем даже в муте");
+    assert!(!texts[1].is_empty());
+    let reply_to = tg.sent.lock().unwrap()[1].reply_to;
+    assert_eq!(
+        reply_to,
+        Some(2),
+        "заглушка — реплаем на войс (getVoiceOptions)"
+    );
+    ctx.store.shutdown().await;
+}
+
+/// §12 п.6: история переживает рестарт — после закрытия и повторного открытия БД
+/// количество и содержимое сообщений не меняются, промпт помнит прошлую жизнь.
+#[tokio::test]
+async fn history_survives_restart_pipeline_level() {
+    let llm = MockLlm::new(&[("answer", &["первое помню", "второе помню"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("restart", 0.0, llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч запомни первый")).await;
+    pipeline::process_message(ctx.clone(), text_msg(2, "сыч запомни второй")).await;
+    let before = ctx.store.message_count(Some(-1001)).await.unwrap();
+    assert_eq!(before, 4); // 2 юзера + 2 ответа Сыча
+
+    // «Рестарт»: закрываем писателя, открываем Store заново по тому же файлу.
+    let path = ctx.cfg.db_path.clone();
+    ctx.store.shutdown().await;
+    drop(ctx);
+
+    let store2 = Store::open(&path, chrono_tz::Europe::Moscow)
+        .await
+        .expect("повторное открытие БД");
+    assert_eq!(
+        store2.message_count(Some(-1001)).await.unwrap(),
+        before,
+        "счётчик не должен плясать после рестарта"
+    );
+    let h = store2.history(-1001, "general", 10).await.unwrap();
+    assert_eq!(h.len(), 4);
+    assert_eq!(h[1].0, "Сыч");
+    assert!(h[1].1.contains("первое помню"));
+    assert!(h[3].1.contains("второе помню"));
+
+    // И на свежем Store промпт собирается из истории прошлой жизни.
+    let llm2 = MockLlm::new(&[("answer", &["ага, вижу историю"])]);
+    let tg2 = MockTg::new();
+    let ctx2 = Arc::new(Ctx {
+        cfg: Arc::new(test_config(path.clone(), 0.0)),
+        store: store2,
+        llm: llm2.clone(),
+        tg: tg2.clone(),
+        bot_user_id: BOT_ID,
+    });
+    pipeline::process_message(ctx2.clone(), text_msg(3, "сыч что я говорил?")).await;
+    let user_prompt = llm2
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer-вызов должен состояться")
+        .user
+        .clone();
+    assert!(
+        user_prompt.contains("первое помню"),
+        "история из прошлой жизни обязана попасть в промпт"
+    );
+    ctx2.store.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(&lock_os));
+}
