@@ -151,27 +151,47 @@ grep -a "тикер напоминаний" /tmp/opencode/m1-accept/bot.log | ta
 ## 7. JSON-роли после фикса шлюза (§3.27)
 
 Шлюз не варил `response_format: json_object` → `reflex`/`archive`/`parse_reminder`
-отвечали 500. После авто-отключения JSON-режим проверьте живьём:
+отвечали 500. После авто-отключения JSON-режима проверено живьём (18.12.2026):
 
-- [ ] 👤 «сыч напомни завтра в 11:00 созвон» ставит напоминание (в логе — либо
-  чистый вызов, либо warn «шлюз не варит response_format=json_object …», и
-  дальше `напоминание поставлено`).
-- [ ] 20+ сообщений в чат → батч «Архивариуса» пишет профили (в логе нет
-  бесконечных `LLM 5xx: 500 role="archive"`):
+- [x] `live_reminder_parse_zavtra_v_11`: реальная модель отдала «завтра в 11:00
+  созвон» → fire_at = завтра 11:00 Europe/Moscow (расхождение 0 мин), текст
+  «Созвон», подтверждение в характере;
+- [x] `live_reminder_handle_stores_and_confirms`: вся ветка — INSERT в БД
+  (`@vasya`, 2026-12-19T08:00Z) + реплай-подтверждение;
+- [x] `live_llm_json_role_reflex_vozvraschaetsya`: reflex вернулся
+  (relationship=48) — до фикса давал None на 500 от шлюза;
 
   ```bash
-  grep -a "5xx" /tmp/opencode/m1-accept/bot.log | tail -5
-  grep -a "response_format" /tmp/opencode/m1-accept/bot.log | tail -3
+  set -a; . ./.env; set +a
+  cargo test --lib live_ -- --ignored --nocapture
   ```
 
+- [ ] 👤 «сыч напомни завтра в 11:00 созвон» прямо в чате (то же, что выше,
+  только через Telegram; в логе — warn «шлюз не варит response_format …» на
+  первом JSON-вызове, дальше напоминание ставится);
 - [ ] 👤 После ответа бота (рефлекс на каждом `SYCH_REFLEX_EVERY`-м ответе) в
-  логе появляется `рефлекс: новая репутация` вместо `LLM не дала JSON`.
+  логе появляется `рефлекс: новая репутация` вместо `LLM не дала JSON`:
+
+  ```bash
+  grep -a "5xx\|response_format\|рефлекс" /tmp/opencode/m1-accept/bot.log | tail -8
+  ```
+
+- [ ] 20+ сообщений в чат → батч «Архивариуса» пишет профили (в логе нет
+  бесконечных `LLM 5xx: 500 role="archive"`).
+
+> Инцидент 18.12.2026: прогон `--ignored` снёс `data/sych.db` у живого бота
+> (cleanup live-теста удалял `cfg.db_path.parent()` = боевой `data/`, а не свой
+> temp-каталог). Базу вернули из дескрипторов процесса (SIGSTOP → копия →
+> SIGTERM), рестарт подхватил её без потерь (17 сообщений, 46 llm_calls).
+> Исправлено в `adc7837`; live-тесты теперь убирают только свои temp-каталоги.
 
 ## 8. Экспорт/импорт на M3-схеме
 
-- [ ] Экспорт/импорт переносят `reminders` и `instructions` без потерь —
-  покрыто `store::tests::export_import_round_trip_with_dossier_and_cache`.
-  Живьём (бот остановлен):
+- [x] Экспорт/импорт переносят таблицы без потерь — покрыто
+  `store::tests::export_import_round_trip_with_dossier_and_cache`. Живьём
+  (18.12.2026, после аварии и восстановления базы): экспорт боевой
+  `data/sych.db` → импорт в чистую БД → повторный экспорт — снимки таблиц
+  идентичны (messages 17, llm_calls 46, search_cache 2, users/chats/chat_members 1):
 
   ```bash
   ./target/debug/sych-rs export --out /tmp/m3-check.json
@@ -191,8 +211,8 @@ sleep 3 && tail -3 /tmp/opencode/m1-accept/bot.log   # «готов поясня
 
 ## Что уже доказано автотестами (человека не требует)
 
-`cargo test` — 124 зелёных (104 юнита + 20 интеграционных), `cargo clippy
---all-targets -- -D warnings` чисто. M3: разбор времени `parseReminder`
+`cargo test` — 131 зелёный (109 юнитов + 22 интеграционных), `cargo clippy
+--all-targets -- -D warnings` чисто; живых под `--ignored` — 7. M3: разбор времени `parseReminder`
 (ISO со смещением, наивное как `SYCH_TZ`, unix сек/мс, битые строки), окно
 валидации (±90 с / 366 суток), фолбэк-парсер JSON из «рассыпавшегося» ответа,
 сквозной прогон напоминания на временной БД (постановка → доставка с топиком →
@@ -205,4 +225,9 @@ sleep 3 && tail -3 /tmp/opencode/m1-accept/bot.log   # «готов поясня
 169.254.169.254, ::1, fe80::/10, fc00::/7, CGNAT 100.64/10, v4-mapped, allowlist
 доменов, резолв имени в loopback), регулярка картинки-по-URL паритетна JS,
 инструкции (hot-reload, регистр/`@`, битый JSON без паники), round-trip дампа с
-`reminders`/`instructions`. Живые LLM-вызовы — под `--ignored` (вывод в отчёте).
+`reminders`/`instructions`. Добавлено после живых находок: разбор вердикта шлюза
+«unsupported response_format» и форма запроса с погашенным флагом, детект
+«мы под systemd» только по `INVOCATION_ID`/`NOTIFY_SOCKET` (сокет `/run/systemd/system`
+есть всегда — ловушка), отказ `/restart` вне systemd и при падении команды (без
+паники), молчание в личке без обращения (фича-паритет) и безусловные `/start`
+`/help` `/version`. Живые LLM-вызовы — под `--ignored` (вывод в отчёте).
