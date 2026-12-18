@@ -2,6 +2,7 @@
 //! порт `logic.js:105-744`). Порядок узлов = порядок Сыча, ветки M2/M3 помечены
 //! явно и пока проваливаются в общий ответ.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -9,9 +10,12 @@ use teloxide::types::Message;
 use tracing::Instrument;
 
 use crate::config::Config;
-use crate::llm::roles::{self, AnswerCtx};
+use crate::dossier;
+use crate::llm::roles::{self, AnswerBudget, AnswerCtx};
 use crate::llm::Llm;
+use crate::media::{self, Prepared, VisionKind};
 use crate::persona;
+use crate::search;
 use crate::stats;
 use crate::store::{Ingested, Store};
 use crate::tg::{self, OutMsg, TgSender};
@@ -24,6 +28,10 @@ pub struct Ctx {
     pub llm: Arc<dyn Llm>,
     pub tg: Arc<dyn TgSender>,
     pub bot_user_id: i64,
+    /// HTTP-клиент с пинами net.rs — им поиск ходит в DDG/Wikipedia (§7.2).
+    pub http: reqwest::Client,
+    /// Счётчик отправленных ответов — по нему `reflex_every` режет рефлекс.
+    pub answers: AtomicU64,
 }
 
 /// Возраст сообщения, после которого оно «старьё» и игнорируется — порт index.js:70-72
@@ -94,7 +102,13 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
 
     let thread = thread_of(&msg);
     let topic_key = topic_key_of(&msg);
-    let text = msg.text().or(msg.caption()).unwrap_or_default().to_string();
+    let mut text = msg.text().or(msg.caption()).unwrap_or_default().to_string();
+    // Порт logic.js:499-501: стикер подписывается эмодзи в тексте (картинку
+    // анимированного Сыч не тащил — подпись остаётся единственным сигналом).
+    if let Some(st) = msg.sticker()
+        && let Some(e) = st.emoji.as_deref() {
+            text.push_str(&format!(" [Отправлен стикер: {e}]"));
+        }
     let clean_lower = text.to_lowercase();
     let is_command = text.trim_start().starts_with('/');
     let media_kind = detect_media_kind(&msg);
@@ -200,7 +214,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // [18-19] Остальные триггеры Сыча: распознаны реестром, обработчики — M2/M3.
+    // [18-19] Остальные триггеры Сыча: распознаны реестром, обработчики — M3.
     let detected = triggers::detect(&clean_lower, is_direct);
     for t in &detected {
         match t {
@@ -208,15 +222,40 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
                 // TODO(M3): json::<Reminder>(parseReminder A.10) + INSERT reminders.
                 tracing::debug!("триггер «напомни» — обработчик в M3, уходит в общий ответ");
             }
-            triggers::Trigger::About(_) => {
-                // TODO(M2): поиск профиля + profileDescription (A.8).
-                tracing::debug!("триггер «расскажи про» — досье в M2, уходит в общий ответ");
-            }
+            triggers::Trigger::About(_) => {} // разберём досье-веткой ниже
             triggers::Trigger::Coin | triggers::Trigger::Number(..) | triggers::Trigger::Who => {
                 // TODO(M3): монетка/число/«кто из нас» + flavor (A.9).
                 tracing::debug!("развлекательный триггер — в M3, уходит в общий ответ");
             }
             triggers::Trigger::Stata => {} // обработан выше
+        }
+    }
+
+    // [19.5] Досье-ответы (M2, A.8): «сыч кто я?» и «расскажи про X» идут через
+    // профиль, а не через болтовню с personalInfo (требование вехи; карта §4.2).
+    if is_direct {
+        if is_self_profile_request(&clean_lower) {
+            let uid = msg.from.as_ref().map(|u| u.id.0 as i64);
+            let display = msg.from.as_ref().map(|u| u.first_name.clone()).unwrap_or_else(|| "Unknown".into());
+            let profile = match uid {
+                Some(u) => ctx.store.profile(chat_id, u).await?,
+                None => None,
+            };
+            let shown = profile.as_ref().and_then(|p| p.real_name.clone()).unwrap_or(display);
+            let answer = describe_or_placeholder(ctx, profile, &shown, chat_id).await;
+            return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
+        }
+        let about = detected.iter().find_map(|t| match t {
+            triggers::Trigger::About(n) => Some(n.clone()),
+            _ => None,
+        });
+        if let Some(needle) = about {
+            if let Some(p) = ctx.store.profile_by_handle(chat_id, &needle).await? {
+                let shown = p.real_name.clone().unwrap_or_else(|| needle.clone());
+                let answer = describe_or_placeholder(ctx, Some(p), &shown, chat_id).await;
+                return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
+            }
+            tracing::debug!("досье на «{needle}» нет — уходит в общий ответ");
         }
     }
 
@@ -242,20 +281,72 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Медиа с обращением: в M1 vision нет — честная заглушка вместо кривого пустого ответа.
-    if text.is_empty() && has_media {
-        ctx.tg
-            .clone()
-            .send(OutMsg {
-                chat_id,
-                thread,
-                reply_to: Some(message_id),
-                text: persona::media_stub(),
-                markdown: false,
-            })
-            .await?;
+    // [21.5] Медиа (M2, §5.2): фото/стикер/видео → vision-части, текстовые
+    // документы → в текст сообщения. Отказ по формату/весу — persona-строка.
+    let mut parts: Vec<serde_json::Value> = Vec::new();
+    let mut budget = AnswerBudget::Dialog;
+    let mut prompt_text = text.clone();
+    if has_media {
+        match prepare_media(ctx, &msg).await {
+            MediaFlow::Vision { part, kind } => {
+                parts.push(part);
+                budget = match kind {
+                    VisionKind::Video => AnswerBudget::Video,
+                    // Фото/стикер — «синтез фактов с картинки», ставка как у
+                    // поиска (docs/03 §3.11: в таблице §6.3 строки для фото нет).
+                    VisionKind::Image => AnswerBudget::Grounded,
+                };
+            }
+            MediaFlow::TextDoc(block) => {
+                prompt_text = if prompt_text.is_empty() {
+                    block
+                } else {
+                    format!("{prompt_text}\n\n{block}")
+                };
+                budget = AnswerBudget::Grounded;
+            }
+            MediaFlow::Reject(line) => {
+                tracing::info!("медиа отклонено: {line}");
+                return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, line, typing).await;
+            }
+            MediaFlow::Failed => {
+                // Порт ветки catch у Сыча: качание упало — отвечаем хотя бы текстом.
+                if prompt_text.is_empty() {
+                    return finish_one_shot(
+                        ctx,
+                        &topic_key,
+                        chat_id,
+                        thread,
+                        message_id,
+                        persona::media_stub(),
+                        typing,
+                    )
+                    .await;
+                }
+                tracing::warn!("медиа не скачалось — отвечаем только текстом");
+            }
+        }
+    } else if prompt_text.is_empty() {
         return Ok(());
     }
+
+    // [21.7] Поиск (M2, §7.1): отдельный дешёвый гейт перед answer(); треп,
+    // медиа и спонтанные вмешательства не гуглятся (дешевле молчать, чем штормить).
+    let mut hits: Vec<search::Hit> = Vec::new();
+    let mut search_block = String::new();
+    if is_direct && !has_media && prompt_text.chars().count() > 3
+        && roles::search_gate(&ctx.llm, &prompt_text, Some(chat_id)).await {
+            let out = search::search(&ctx.http, &ctx.store, &ctx.cfg, &prompt_text).await;
+            if out.is_empty() {
+                tracing::info!("поиск не дал результатов — отвечаю по своим знаниям");
+            } else {
+                let source = out.source;
+                hits = out.hits;
+                budget = AnswerBudget::Grounded;
+                search_block = crate::llm::prompts::search_block(&hit_triples(&hits));
+                tracing::info!(count = hits.len(), source = source.as_str(), "поиск инжектирован");
+            }
+        }
 
     // [22] Ответ.
     if typing.is_none() {
@@ -266,18 +357,49 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         .reply_to_message()
         .and_then(|r| r.text().or(r.caption()).map(str::to_string));
 
+    // Досье автора реплики — блок personalInfo (порт ai.js:225-235).
+    let sender_uid = msg.from.as_ref().map(|u| u.id.0 as i64);
+    let sender_profile = match sender_uid {
+        Some(u) => ctx.store.profile(chat_id, u).await.unwrap_or(None),
+        None => None,
+    };
+    let personal_info = dossier::personal_info(sender_profile.as_ref());
+
     let answer_ctx = AnswerCtx {
         chat_id,
         sender_name: &msg.from.as_ref().map(|u| u.first_name.clone()).unwrap_or_else(|| "Unknown".into()),
-        text: &text,
+        text: &prompt_text,
         reply_text: reply_text.as_deref(),
         spontaneous: !is_direct,
         history_block: &history_block,
-        // TODO(M2): спец-инструкция + досье (ai.js:225-235).
-        personal_info: "",
+        personal_info: &personal_info,
+        search_block: &search_block,
+        parts,
+        budget,
     };
 
-    let reply = match roles::answer(&ctx.llm, &ctx.cfg, &answer_ctx).await {
+    let mut reply = roles::answer(&ctx.llm, &ctx.cfg, &answer_ctx).await;
+    // §7.3: после поиска модель вернула пустоту — повтор БЕЗ блока и без
+    // второго поиска (двойной поиск = двойная латентность). Блок бывает только
+    // без медиа, поэтому parts в повторе заведомо пустой.
+    if matches!(reply, Err(crate::llm::LlmError::Empty)) && !search_block.is_empty() {
+        tracing::warn!("пустой ответ с блоком поиска — повтор без блока");
+        let bare = AnswerCtx {
+            chat_id,
+            sender_name: answer_ctx.sender_name,
+            text: &prompt_text,
+            reply_text: reply_text.as_deref(),
+            spontaneous: !is_direct,
+            history_block: &history_block,
+            personal_info: &personal_info,
+            search_block: "",
+            parts: Vec::new(),
+            budget: AnswerBudget::Dialog,
+        };
+        reply = roles::answer(&ctx.llm, &ctx.cfg, &bare).await;
+    }
+
+    let reply = match reply {
         Ok(text) => text,
         Err(crate::llm::LlmError::Empty) => {
             tracing::error!("LLM вернула пустоту");
@@ -291,6 +413,15 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         }
     };
 
+    // Строка источников — порт ai.js:290-304: «Нашел тут: [t](u) • …» ≤3.
+    let reply = if hits.is_empty() {
+        reply
+    } else if let Some(line) = crate::llm::prompts::links_line(&hit_triples(&hits)) {
+        format!("{reply}{line}")
+    } else {
+        reply
+    };
+
     let sent_id = tg::send_chunked(&ctx.tg, chat_id, thread, Some(message_id), &reply).await?;
     if let Some(mid) = sent_id {
         // Ответ бота — в ту же ленту: история строится из messages.
@@ -298,11 +429,128 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
             .append_bot_reply(chat_id, &topic_key, Some(mid), &reply)
             .await?;
         tracing::info!("ответ отправлен ({} симв.)", reply.chars().count());
+        // Рефлекс после ОТПРАВЛЕННОГО ответа (M2, §8.2): fire-and-forget.
+        if let Some(uid) = sender_uid {
+            dossier::spawn_reflex(ctx.clone(), chat_id, uid);
+        }
     }
-    // TODO(M2): рефлекс analyzeImmediate после отправленного ответа (fire-and-forget).
 
     drop(typing);
     Ok(())
+}
+
+/// «Сыч кто я?» / «кто я такой» — порт намерения ветки «досье» (карта §1.2:
+/// у Сыча ответ уходил в общий LLM, но с инжектированным personalInfo; по
+/// требованию вехи M2 делаем честный вызов A.8).
+fn is_self_profile_request(lower: &str) -> bool {
+    static RE: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        fancy_regex::Regex::new(r"(?:^|[\s,!])(?:кто|какий|какой)\s+я(?:\s|$|[?!.])").expect("regex")
+    });
+    re.is_match(lower).unwrap_or(false)
+}
+
+/// A.8 по профилю; пустой досье-профиль тоже отдаём модели — «фактов мало,
+/// так и скажи» (пункт 5 промпта A.8), а не сочиняем заглушку.
+async fn describe_or_placeholder(ctx: &Arc<Ctx>, profile: Option<crate::store::Profile>, name: &str, chat_id: i64) -> String {
+    let empty = crate::store::Profile {
+        user_id: 0,
+        real_name: None,
+        facts: String::new(),
+        attitude: String::new(),
+        relationship: 50,
+    };
+    let p = profile.as_ref().unwrap_or(&empty);
+    match dossier::describe_profile(&ctx.llm, p, name, chat_id).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("describe упал: {e:#}");
+            persona::error_reply(&e.to_string())
+        }
+    }
+}
+
+/// Одиночный ответ (досье/отказ): чанками в ленту + в историю, typing гасим.
+async fn finish_one_shot(
+    ctx: &Arc<Ctx>,
+    topic_key: &str,
+    chat_id: i64,
+    thread: Option<i32>,
+    reply_to: i64,
+    text: String,
+    mut typing: Option<tg::TypingGuard>,
+) -> anyhow::Result<()> {
+    if typing.is_none() {
+        typing = Some(tg::TypingGuard::start(ctx.tg.clone(), chat_id, thread));
+    }
+    let sent = tg::send_chunked(&ctx.tg, chat_id, thread, Some(reply_to), &text).await?;
+    if let Some(mid) = sent {
+        ctx.store.append_bot_reply(chat_id, topic_key, Some(mid), &text).await?;
+    }
+    drop(typing);
+    Ok(())
+}
+
+/// Чем конвейер наполнит ответ после скачивания вложения.
+enum MediaFlow {
+    Vision { part: serde_json::Value, kind: VisionKind },
+    TextDoc(String),
+    /// Честный отказ in-character (вес/формат) — порт «🐢/🐘/🗿»-веток Сыча.
+    Reject(String),
+    /// Скачивание упало — продолжим текстом (или заглушкой, если текста нет).
+    Failed,
+}
+
+/// Порт логики media-ветки logic.js:494-560 c нашими улучшениями: лимит
+/// проверяется по метаданным ДО скачивания, MIME-политика — в media::prepare.
+async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message) -> MediaFlow {
+    let max_bytes = ctx.cfg.max_media_mb as u64 * 1024 * 1024;
+    let over = |size: Option<u64>| size.is_some_and(|s| s > max_bytes);
+
+    let (kind, file_id, size, mime, name, animated): (
+        &str, String, Option<u64>, String, Option<String>, bool,
+    ) = if let Some(v) = msg.video() {
+        ("video", v.file.id.0.clone(), Some(v.file.size as u64), v.mime_type.as_ref().map(|m| m.to_string()).unwrap_or_default(), v.file_name.clone(), false)
+    } else if let Some(st) = msg.sticker() {
+        ("sticker", st.file.id.0.clone(), Some(st.file.size as u64), "image/webp".into(), None, st.flags.is_video || st.flags.is_animated)
+    } else if let Some(d) = msg.document() {
+        ("document", d.file.id.0.clone(), Some(d.file.size as u64), d.mime_type.as_ref().map(|m| m.to_string()).unwrap_or_default(), d.file_name.clone(), false)
+    } else if let Some(ph) = msg.photo() {
+        // Берём последний вариант — самый большой (так делал Сыч: [length-1]).
+        match ph.last() {
+            Some(p) => ("photo", p.file.id.0.clone(), Some(p.file.size as u64), "image/jpeg".into(), None, false),
+            None => return MediaFlow::Failed,
+        }
+    } else {
+        return MediaFlow::Failed;
+    };
+
+    if over(size) {
+        return MediaFlow::Reject(media::Reject::TooBig.persona_line());
+    }
+    // Анимированный стикер: Сыч не качал вовсе — экономим трафик сразу.
+    if kind == "sticker" && animated {
+        tracing::debug!("анимированный стикер — картинку не тащим, эмодзи-подпись уже в тексте");
+        return MediaFlow::Failed;
+    }
+    let bytes = match ctx.tg.clone().fetch_file(file_id, max_bytes).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("скачивание не удалось: {e:#}");
+            return MediaFlow::Failed;
+        }
+    };
+    match media::prepare(kind, &mime, bytes.len() as u64, animated, name.as_deref(), &bytes) {
+        Ok(Prepared::Vision { part, kind }) => MediaFlow::Vision { part, kind },
+        Ok(Prepared::TextDoc { name, text }) => {
+            MediaFlow::TextDoc(format!("[Документ {name}]\n{text}"))
+        }
+        Err(r) => MediaFlow::Reject(r.persona_line()),
+    }
+}
+
+fn hit_triples(hits: &[search::Hit]) -> Vec<(String, String, String)> {
+    hits.iter().map(|h| (h.title.clone(), h.snippet.clone(), h.url.clone())).collect()
 }
 
 /// Служебный репорт админу в личку; без ADMIN_USER_ID — только лог (деградация §10).

@@ -181,7 +181,16 @@ async fn run_bot() -> anyhow::Result<()> {
         llm,
         tg,
         bot_user_id: me.id.0 as i64,
+        http: http.clone(),
+        answers: std::sync::atomic::AtomicU64::new(0),
     });
+
+    // Фоновый «Архивариус» (M2, §8.1): тикер 60 с, батчи по 20 сообщений.
+    // Живёт до конца процесса; kill при остановке не нужен — задания fire-and-forget.
+    {
+        let wctx = ctx.clone();
+        tokio::spawn(async move { sych_rs::dossier::worker_loop(wctx).await });
+    }
 
     // teloxide 0.17 / dptree: нас интересуют только новые сообщения (редактированные
     // не обрабатывались и у Сыча: bot.on('message')). Один endpoint на весь апдейт:

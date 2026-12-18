@@ -12,10 +12,40 @@ use crate::config::{Config, Effort};
 
 /// Ставки max_tokens по ролям (§6.3, таблица): answer 900, гейты 700, JSON 800.
 const MAX_TOKENS_ANSWER: u32 = 900;
+/// answer + поиск/документы: синтез фактов — effort low, 1200 (§6.3).
+const MAX_TOKENS_GROUNDED: u32 = 1200;
+/// answer с видео: ниже 1000 доказанно пусто (протокол §1e), ставка 1500.
+const MAX_TOKENS_VIDEO: u32 = 1500;
 const MAX_TOKENS_GATE: u32 = 700;
 const MAX_TOKENS_JSON: u32 = 800;
 /// Потолок после удвоения при finish_reason=length (§6.3).
 const MAX_TOKENS_CEILING: u32 = 3000;
+
+/// Чем «тяжёлый» ответ: обычная болтовня — knob effort_answer; поиск/документы
+/// и видео — effort low + повышенные токены (таблица §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AnswerBudget {
+    #[default]
+    Dialog,
+    Grounded,
+    Video,
+}
+
+impl AnswerBudget {
+    fn max_tokens(self) -> u32 {
+        match self {
+            Self::Dialog => MAX_TOKENS_ANSWER,
+            Self::Grounded => MAX_TOKENS_GROUNDED,
+            Self::Video => MAX_TOKENS_VIDEO,
+        }
+    }
+    fn effort(self, cfg: &Config) -> Effort {
+        match self {
+            Self::Dialog => cfg.effort_answer,
+            Self::Grounded | Self::Video => Effort::Low,
+        }
+    }
+}
 
 /// Контекст творческого ответа.
 pub struct AnswerCtx<'a> {
@@ -28,8 +58,14 @@ pub struct AnswerCtx<'a> {
     pub spontaneous: bool,
     /// Блок истории «Имя: текст» (последние 20 сообщений).
     pub history_block: &'a str,
-    /// Спец-инструкция + досье; в M1 пустая строка (контуры — M2).
+    /// Спец-инструкция + досье (ai.js:225-235); пустая строка — досье нет.
     pub personal_info: &'a str,
+    /// Блок «=== РЕЗУЛЬТАТЫ ПОИСКА ===» (§7.3); пустая строка — поиска не было.
+    pub search_block: &'a str,
+    /// Media-части (фото/стикер/видео) — content-массив вместо строки (§5.2).
+    pub parts: Vec<serde_json::Value>,
+    /// Ставки токенов/effort (таблица §6.3).
+    pub budget: AnswerBudget,
 }
 
 /// Пост-обработка текста ответа — порт чистки ai.js:283-286 (снятие ```-ограждений).
@@ -56,14 +92,26 @@ pub async fn answer(llm: &Arc<dyn Llm>, cfg: &Config, ctx: &AnswerCtx<'_>) -> Re
         reply_context: &reply_context,
         history: ctx.history_block,
         personal_info: ctx.personal_info,
+        search_block: ctx.search_block,
     });
+
+    // Media-ответ: content-массив — сначала промпт текстовой частью, затем
+    // части вложений (image_url/video_url). Без медиа — обычная строка.
+    let wire_parts = if ctx.parts.is_empty() {
+        Vec::new()
+    } else {
+        let mut v = vec![serde_json::json!({"type": "text", "text": user_prompt})];
+        v.extend(ctx.parts.iter().cloned());
+        v
+    };
 
     let base = ChatRequest {
         role: Role::Answer,
         system: Some(prompts::SYSTEM.to_string()),
         user: user_prompt,
-        max_tokens: MAX_TOKENS_ANSWER,
-        effort: cfg.effort_answer,
+        parts: wire_parts,
+        max_tokens: ctx.budget.max_tokens(),
+        effort: ctx.budget.effort(cfg),
         temperature: Some(0.9), // creative-температура Сыча (ai.js:113)
         json_mode: false,
         chat_id: Some(ctx.chat_id),
@@ -86,13 +134,14 @@ pub async fn answer(llm: &Arc<dyn Llm>, cfg: &Config, ctx: &AnswerCtx<'_>) -> Re
     Ok(text)
 }
 
-/// Дешёвый YES/NO-гейт (shouldAnswer и компания). Провал любого вида — `false`:
-/// консервативная деградация как у Сыча (карта §5.3).
+/// Дешёвый YES/NO-гейт (shouldAnswer, search_gate и компания). Провал любого
+/// вида — `false`: консервативная деградация как у Сыча (карта §5.3).
 pub async fn yes_no(llm: &Arc<dyn Llm>, role: Role, prompt: String, chat_id: Option<i64>) -> bool {
     let req = ChatRequest {
         role,
         system: None,
         user: prompt,
+        parts: Vec::new(),
         max_tokens: MAX_TOKENS_GATE,
         effort: Effort::None,
         temperature: Some(0.2), // «рабочая лошадка для логики» (config.js:27)
@@ -114,18 +163,21 @@ pub async fn yes_no(llm: &Arc<dyn Llm>, role: Role, prompt: String, chat_id: Opt
 
 /// JSON-роль с полным поясом (§6.4): json_object → extract_json → serde;
 /// провал — один повтор с «ТОЛЬКО JSON»; и тогда None — вызывающий деградирует.
+/// `effort` — по таблице §6.3: reflex/describe = none, archive = knob low.
 pub async fn json<T: DeserializeOwned>(
     llm: &Arc<dyn Llm>,
     role: Role,
     prompt: String,
     chat_id: Option<i64>,
+    effort: Effort,
 ) -> Option<T> {
     let base = ChatRequest {
         role,
         system: None,
         user: prompt,
+        parts: Vec::new(),
         max_tokens: MAX_TOKENS_JSON,
-        effort: Effort::None,
+        effort,
         temperature: Some(0.2),
         json_mode: true,
         chat_id,
@@ -170,6 +222,153 @@ pub async fn warmup(llm: &Arc<dyn Llm>) -> Result<(), LlmError> {
         return Err(LlmError::Empty);
     }
     Ok(())
+}
+
+// ---------- Роли вехи M2 ----------
+
+/// Гейт «нужен ли поиск» (§7.1): YES/NO, effort none. Провал = нет поиска
+/// (консервативно, как у Сыча при упавшем гейте).
+pub async fn search_gate(llm: &Arc<dyn Llm>, user_message: &str, chat_id: Option<i64>) -> bool {
+    yes_no(
+        llm,
+        Role::SearchGate,
+        prompts::search_gate(user_message),
+        chat_id,
+    )
+    .await
+}
+
+/// Ответ одного пользователя из A.4. serde: realName → real_name (имена в
+/// промпте — camelCase, в БД — snake).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ArchiveUser {
+    #[serde(rename = "realName", default)]
+    pub real_name: Option<String>,
+    #[serde(default)]
+    pub facts: String,
+    #[serde(default)]
+    pub attitude: String,
+    #[serde(default)]
+    pub relationship: Option<i64>,
+}
+
+/// Результат батча «Архивариус»: ключи JSON — id пользователей строкой.
+pub type ArchiveOut = std::collections::HashMap<String, ArchiveUser>;
+
+/// Батч «Архивариус» (A.4, §8.1). max_tokens 1200 по таблице §6.3 —
+/// отдельной ставки у json-роли нет, но archive ходит с effort knob'а.
+pub async fn archive(
+    llm: &Arc<dyn Llm>,
+    known_info: &str,
+    chat_log: &str,
+    chat_id: i64,
+    effort: Effort,
+) -> Option<ArchiveOut> {
+    // У archive повышенный бюджет: выдача на 2+ пользователей легко переваливает
+    // за 800 токенов, а обрезанный JSON = потеря батча (курсор не двинется).
+    let prompt = prompts::archive(known_info, chat_log);
+    json_with_budget(llm, Role::Archive, prompt, Some(chat_id), effort, 1200).await
+}
+
+/// Рефлекс репутации после ответа (A.3, §8.2).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ReflexOut {
+    #[serde(default)]
+    pub relationship: Option<i64>,
+    #[serde(default)]
+    pub facts: String,
+    #[serde(default)]
+    pub attitude: String,
+}
+
+pub async fn reflex(
+    llm: &Arc<dyn Llm>,
+    relationship: i64,
+    facts: &str,
+    last_messages: &str,
+    chat_id: i64,
+) -> Option<ReflexOut> {
+    json(
+        llm,
+        Role::Reflex,
+        prompts::reflex(relationship, facts, last_messages),
+        Some(chat_id),
+        Effort::None,
+    )
+    .await
+}
+
+/// Характеристика по досье («сыч кто я?», «расскажи про X») — A.8, role=describe.
+pub async fn describe(
+    llm: &Arc<dyn Llm>,
+    name: &str,
+    data_json: &str,
+    relationship: i64,
+    chat_id: i64,
+) -> Result<String, LlmError> {
+    let req = ChatRequest {
+        role: Role::Describe,
+        system: Some(prompts::SYSTEM.to_string()),
+        user: prompts::profile_description(name, data_json, relationship),
+        parts: Vec::new(),
+        max_tokens: MAX_TOKENS_JSON,
+        effort: Effort::None,
+        temperature: Some(0.9),
+        json_mode: false,
+        chat_id: Some(chat_id),
+    };
+    let outcome = llm.clone().ask(req).await?;
+    let text = clean_reply(&outcome.text);
+    if text.is_empty() {
+        return Err(LlmError::Empty);
+    }
+    Ok(text)
+}
+
+/// Тот же пояс, что у `json`, но с индивидуальной ставкой max_tokens.
+async fn json_with_budget<T: DeserializeOwned>(
+    llm: &Arc<dyn Llm>,
+    role: Role,
+    prompt: String,
+    chat_id: Option<i64>,
+    effort: Effort,
+    max_tokens: u32,
+) -> Option<T> {
+    let base = ChatRequest {
+        role,
+        system: None,
+        user: prompt,
+        parts: Vec::new(),
+        max_tokens,
+        effort,
+        temperature: Some(0.2),
+        json_mode: true,
+        chat_id,
+    };
+    for attempt in 0..2 {
+        let req = if attempt == 0 {
+            base.clone()
+        } else {
+            ChatRequest {
+                user: format!("{}\n\nТОЛЬКО JSON, без пояснений.", base.user),
+                ..base.clone()
+            }
+        };
+        match llm.clone().ask(req).await {
+            Ok(o) => {
+                if let Some(slice) = extract_json(&o.text) {
+                    match serde_json::from_str::<T>(slice) {
+                        Ok(v) => return Some(v),
+                        Err(e) => tracing::warn!(role = role.as_str(), attempt, "JSON не парсится: {e}"),
+                    }
+                } else {
+                    tracing::warn!(role = role.as_str(), attempt, "в ответе нет JSON-объекта");
+                }
+            }
+            Err(e) => tracing::warn!(role = role.as_str(), attempt, "JSON-вызов упал: {e}"),
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -250,6 +449,9 @@ mod tests {
             buffer_size: 20,
             max_media_mb: 20,
             search_domains_allow: String::new(),
+            search_ddg_base: "https://html.duckduckgo.com/html".into(),
+            search_wiki_base: "https://ru.wikipedia.org".into(),
+            reflex_every: 1,
         }
     }
 
@@ -262,6 +464,9 @@ mod tests {
             spontaneous: false,
             history_block: history,
             personal_info: "",
+            search_block: "",
+            parts: Vec::new(),
+            budget: AnswerBudget::default(),
         }
     }
 
@@ -335,7 +540,7 @@ mod tests {
             &[("не то", None), ("{\"relationship\":41}", None)],
         )]);
         let llm: Arc<dyn Llm> = mock.clone();
-        let got: Option<P> = json(&llm, Role::Reflex, "промпт".into(), Some(1)).await;
+        let got: Option<P> = json(&llm, Role::Reflex, "промпт".into(), Some(1), Effort::None).await;
         assert_eq!(got, Some(P { relationship: 41 }));
         let asked = mock.asked_requests();
         assert_eq!(asked.len(), 2);
@@ -352,7 +557,7 @@ mod tests {
         }
         let mock = ScriptedLlm::new(&[("reflex", &[("не json", None)])]);
         let llm: Arc<dyn Llm> = mock.clone();
-        let got: Option<P> = json(&llm, Role::Reflex, "п".into(), None).await;
+        let got: Option<P> = json(&llm, Role::Reflex, "п".into(), None, Effort::None).await;
         assert!(got.is_none());
     }
 }

@@ -68,6 +68,10 @@ pub struct ChatRequest {
     pub role: Role,
     pub system: Option<String>,
     pub user: String,
+    /// Media-части (M2, §5.2): непустой список становится content-массивом
+    /// [{type:text},{type:image_url|video_url,…}] вместо строки `user`.
+    /// Текст реплики тогда уже включён в части как {"type":"text"}.
+    pub parts: Vec<serde_json::Value>,
     pub max_tokens: u32,
     pub effort: Effort,
     pub temperature: Option<f32>,
@@ -82,6 +86,7 @@ impl ChatRequest {
             role,
             system: None,
             user,
+            parts: Vec::new(),
             max_tokens: 700,
             effort: Effort::None,
             temperature: Some(0.2),
@@ -160,9 +165,9 @@ struct ApiReasoning {
 // ---------- DTO запроса ----------
 
 #[derive(Serialize)]
-struct WireRequest<'a> {
-    model: &'a str,
-    messages: Vec<WireMessage<'a>>,
+struct WireRequest {
+    model: String,
+    messages: Vec<WireMessage>,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
@@ -174,9 +179,10 @@ struct WireRequest<'a> {
 }
 
 #[derive(Serialize)]
-struct WireMessage<'a> {
+struct WireMessage {
     role: &'static str,
-    content: &'a str,
+    /// Строка ИЛИ content-массив с media-частями (§5.2: image_url/video_url).
+    content: serde_json::Value,
 }
 
 /// Максимум попыток; сетка 1с → 2с → 4с с джиттером ±20% (§6.2).
@@ -238,20 +244,27 @@ impl LlmClient {
     }
 
     /// Готовит JSON запроса (в чистом виде — чтобы моки и warmup не тащили транспорт).
-    fn wire<'a>(req: &'a ChatRequest, model: &'a str) -> WireRequest<'a> {
+    fn wire(req: &ChatRequest, model: &str) -> WireRequest {
         let mut messages = Vec::with_capacity(2);
         if let Some(sys) = &req.system {
             messages.push(WireMessage {
                 role: "system",
-                content: sys,
+                content: serde_json::Value::String(sys.clone()),
             });
         }
+        // Media-сообщение: content — массив частей (text + image_url/video_url),
+        // обычный — строка. Формы равны для OpenAI-совместимого API (§5.2).
+        let content = if req.parts.is_empty() {
+            serde_json::Value::String(req.user.clone())
+        } else {
+            serde_json::Value::Array(req.parts.clone())
+        };
         messages.push(WireMessage {
             role: "user",
-            content: &req.user,
+            content,
         });
         WireRequest {
-            model,
+            model: model.to_string(),
             messages,
             max_tokens: req.max_tokens,
             temperature: req.temperature,

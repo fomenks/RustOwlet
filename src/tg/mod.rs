@@ -9,6 +9,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use anyhow::Context as _;
+use teloxide::net::Download as _;
 use teloxide::payloads::{SendChatActionSetters, SendMessageSetters};
 use teloxide::prelude::Requester;
 use teloxide::types::{
@@ -38,6 +40,9 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub trait TgSender: Send + Sync {
     fn send(self: Arc<Self>, m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>>;
     fn typing(self: Arc<Self>, chat_id: i64, thread: Option<i32>) -> BoxFuture<()>;
+    /// getFile + скачивание содержимого (медиа-ветка §5.2). Проверяет лимит по
+    /// метаданным файла, чтобы не качать 20-мегабайтные хвосты впустую.
+    fn fetch_file(self: Arc<Self>, file_id: String, max_bytes: u64) -> BoxFuture<anyhow::Result<Vec<u8>>>;
 }
 
 /// Бот + кэшированный профиль из getMe. botId у Сыча брался из префикса токена
@@ -94,6 +99,48 @@ impl TgSender for TgSenderImpl {
             // Ошибку глотаем: heartbeat — косметика (как .catch(() => {}) у Сыча).
             let _ = req.await;
         })
+    }
+
+    fn fetch_file(self: Arc<Self>, file_id: String, max_bytes: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
+        Box::pin(async move {
+            // Порт getFileLink+axios(arraybuffer) из ветки медиа (logic.js:503-560).
+            let file = self
+                .bot
+                .get_file(teloxide::types::FileId(file_id))
+                .await
+                .context("getFile не удался")?;
+            // teloxide подставляет u32::MAX, когда размера в метаданных нет, —
+            // тогда проверку пропускаем (как и Сыч: undefined > лимита == false).
+            if file.meta.size != u32::MAX && file.meta.size as u64 > max_bytes {
+                anyhow::bail!("файл {} байт не влезает в лимит {max_bytes}", file.meta.size);
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            self.bot
+                .download_file(&file.path, &mut buf)
+                .await
+                .context("скачивание файла не удалось")?;
+            Ok(buf)
+        })
+    }
+}
+
+#[cfg(test)]
+pub mod stubs {
+    use super::*;
+
+    /// Заглушка отправки для тестов, которым отправка неинтересна (досье, поиск).
+    pub struct NullSender;
+
+    impl TgSender for NullSender {
+        fn send(self: Arc<Self>, _m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>> {
+            Box::pin(async { Ok(Some(1)) })
+        }
+        fn typing(self: Arc<Self>, _chat_id: i64, _thread: Option<i32>) -> BoxFuture<()> {
+            Box::pin(async {})
+        }
+        fn fetch_file(self: Arc<Self>, _file_id: String, _max: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
+            Box::pin(async { anyhow::bail!("в NullSender файлов нет") })
+        }
     }
 }
 
@@ -337,6 +384,9 @@ mod tests {
             }
             fn typing(self: Arc<Self>, _: i64, _: Option<i32>) -> BoxFuture<()> {
                 Box::pin(async {})
+            }
+            fn fetch_file(self: Arc<Self>, _: String, _: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
+                Box::pin(async { anyhow::bail!("файлов нет") })
             }
         }
         let flaky = Arc::new(FlakyMarkdown {

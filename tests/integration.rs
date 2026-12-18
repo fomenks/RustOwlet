@@ -115,6 +115,12 @@ impl TgSender for MockTg {
             self.typing_calls.fetch_add(1, Ordering::SeqCst);
         })
     }
+
+    fn fetch_file(self: Arc<Self>, _file_id: String, _max_bytes: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
+        // Медиа в интеграционных тестах эмулируется на unit-уровне (media.rs);
+        // здесь fetch_file не вызывается ни в одном сценарии.
+        Box::pin(async { anyhow::bail!("в MockTg файлов нет") })
+    }
 }
 
 // ---------- Синтетические апдейты ----------
@@ -194,6 +200,9 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         buffer_size: 20,
         max_media_mb: 20,
         search_domains_allow: String::new(),
+        search_ddg_base: "https://html.duckduckgo.com/html".into(),
+        search_wiki_base: "https://ru.wikipedia.org".into(),
+        reflex_every: 1,
     }
 }
 
@@ -217,6 +226,8 @@ async fn mk_ctx(tag: &str, p_prob: f64, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> A
         llm,
         tg,
         bot_user_id: BOT_ID,
+        http: reqwest::Client::new(),
+        answers: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -503,6 +514,8 @@ async fn history_survives_restart_pipeline_level() {
         llm: llm2.clone(),
         tg: tg2.clone(),
         bot_user_id: BOT_ID,
+        http: reqwest::Client::new(),
+        answers: std::sync::atomic::AtomicU64::new(0),
     });
     pipeline::process_message(ctx2.clone(), text_msg(3, "сыч что я говорил?")).await;
     let user_prompt = llm2
