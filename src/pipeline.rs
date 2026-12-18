@@ -149,6 +149,8 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     let voice_like = matches!(media_kind, Some("voice") | Some("audio"));
 
     // [2] Инжест + дедупликация: повторный update не обрабатывается вторично (§5.2).
+    // Перед инжестом подсматриваем, был ли чат в базе — для алерта «новый контакт».
+    let known_chat = ctx.store.has_chat(chat_id).await.unwrap_or(true);
     let ing = Ingested {
         message_id,
         chat_id,
@@ -166,6 +168,16 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     };
     if !ctx.store.ingest(ing).await? {
         tracing::debug!("дубликат update — закрываем без обработки");
+        return Ok(());
+    }
+
+    // [2.5] M3 security-протокол (§1, карта §1.3): алерт о новом чате, «Батя ушёл»,
+    // «чат без админа», пересылка чужих ЛС — до всякой другой обработки.
+    // Без ADMIN_USER_ID весь модуль спит (деградация §10).
+    if !known_chat {
+        tg::security::alert_new_chat(ctx, &msg, &text).await;
+    }
+    if tg::security::gate(ctx, &msg).await == tg::security::Decision::Handled {
         return Ok(());
     }
 
@@ -405,11 +417,35 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // [21.6] Картинка-по-URL (M3, §5.2): Сыч тащил первую jpg/png/gif-ссылку из
+    // текста (или реплая) без всякой защиты (карта §11.3). Мы берём ту же ветку,
+    // но с SSRF-политикой: отказ по приватным адресам/чужим редиректам — тихий,
+    // отвечаем текстом (как пустой catch у Сыча, только с логом).
+    if !has_media && parts.is_empty() {
+        let candidate = media::extract_image_url(&prompt_text)
+            .or_else(|| reply_text.as_deref().and_then(media::extract_image_url));
+        if let Some(url) = candidate {
+            let max_bytes = ctx.cfg.max_media_mb as u64 * 1024 * 1024;
+            match media::fetch_url_image(&ctx.cfg.search_domains_allow, max_bytes, &url).await {
+                Ok(Prepared::Vision { part, kind }) => {
+                    parts.push(part);
+                    budget = match kind {
+                        VisionKind::Video => AnswerBudget::Video,
+                        VisionKind::Image => AnswerBudget::Grounded,
+                    };
+                    tracing::info!("картинка по URL взята (SSRF-политика пройдена)");
+                }
+                Ok(Prepared::TextDoc { .. }) => unreachable!("картинка текстовым не бывает"),
+                Err(why) => tracing::info!("картинка по URL отклонена: {why}"),
+            }
+        }
+    }
+
     // [21.7] Поиск (M2, §7.1): отдельный дешёвый гейт перед answer(); треп,
     // медиа и спонтанные вмешательства не гуглятся (дешевле молчать, чем штормить).
     let mut hits: Vec<search::Hit> = Vec::new();
     let mut search_block = String::new();
-    if is_direct && !has_media && prompt_text.chars().count() > 3
+    if is_direct && !has_media && parts.is_empty() && prompt_text.chars().count() > 3
         && roles::search_gate(&ctx.llm, &prompt_text, Some(chat_id)).await {
             let out = search::search(&ctx.http, &ctx.store, &ctx.cfg, &prompt_text).await;
             if out.is_empty() {
@@ -428,17 +464,17 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         typing = Some(tg::TypingGuard::start(ctx.tg.clone(), chat_id, thread));
     }
 
-    let reply_text = msg
-        .reply_to_message()
-        .and_then(|r| r.text().or(r.caption()).map(str::to_string));
-
-    // Досье автора реплики — блок personalInfo (порт ai.js:225-235).
+    // Досье автора реплики + его спец-инструкция — блок personalInfo (порт ai.js:225-235).
     let sender_uid = msg.from.as_ref().map(|u| u.id.0 as i64);
     let sender_profile = match sender_uid {
         Some(u) => ctx.store.profile(chat_id, u).await.unwrap_or(None),
         None => None,
     };
-    let personal_info = dossier::personal_info(sender_profile.as_ref());
+    // M3: hot-reload персональных инструкций — файл читается заново на каждый ответ.
+    let sender_username = msg.from.as_ref().and_then(|u| u.username.clone());
+    let instruction = persona::user_instruction(&ctx.cfg.instructions_path, sender_username.as_deref());
+    let personal_info =
+        dossier::personal_info_with_instruction(sender_profile.as_ref(), &instruction);
 
     let answer_ctx = AnswerCtx {
         chat_id,
@@ -721,6 +757,23 @@ async fn handle_command(
             reply(help_text()).await;
             Some(())
         }
+        "/restart" => {
+            // Порт logic.js:362-368: только админу, и только под systemd (у Сыча был
+            // pm2). Вне systemd — вежливый отказ, никакой паники/ exec вслепую.
+            let is_admin = ctx.cfg.admin_user_id.is_some()
+                && msg.from.as_ref().map(|u| u.id.0 as i64) == ctx.cfg.admin_user_id;
+            if !is_admin {
+                tracing::info!("/restart от не-админа — игнор");
+                return Some(()); // съели, чтобы не упало в общий ответ
+            }
+            match systemd_restart(&ctx.cfg.systemd_unit).await {
+                Ok(()) => reply("🔄 Перезагружаюсь...".to_string()).await,
+                Err(reason) => {
+                    reply(format!("🤝 {reason}")).await;
+                }
+            }
+            Some(())
+        }
         "/mute" => {
             let topic_key = topic_key_of(msg);
             let now_muted = ctx.store.toggle_mute(chat_id, &topic_key).await.ok()?;
@@ -742,6 +795,42 @@ async fn handle_command(
         }
         _ => None,
     }
+}
+
+/// `/restart` (M3). Под systemd — `systemctl restart <unit>`; процесс убьёт и
+/// поднимет заново сам (Restart=always), поэтому ответ юзеру уходит «на выход».
+/// Вне systemd (нет переменных и сокета) — честный отказ строкой, юзер видит
+/// причину, а не молчание. Возвращает Err(причина) для отказной ветки.
+pub async fn systemd_restart(unit: &str) -> Result<(), String> {
+    if !in_systemd() {
+        return Err("Я сейчас живу не под systemd, перезапустить себя не могу — \
+                    попроси админа поднять меня вручную (systemctl restart или nohup)."
+            .to_string());
+    }
+    let unit = format!("{unit}.service");
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("systemctl")
+            .arg("restart")
+            .arg(&unit)
+            .output()
+    })
+    .await
+    .map_err(|e| format!("не запустить systemctl: {e}"))?
+    .map_err(|e| format!("systemctl не стартовал: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("systemctl отказал: {err}"))
+    }
+}
+
+/// Признак, что процесс крутится как systemd-юнит: systemd задаёт сервису
+/// `NOTIFY_SOCKET`/`INVOCATION_ID` и оставляет сокет `/run/systemd/system`.
+fn in_systemd() -> bool {
+    std::env::var_os("NOTIFY_SOCKET").is_some()
+        || std::env::var_os("INVOCATION_ID").is_some()
+        || std::path::Path::new("/run/systemd/system").exists()
 }
 
 /// Справка — дословный порт `logic.js:323-350`.
