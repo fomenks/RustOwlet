@@ -57,8 +57,7 @@ pub struct Config {
     pub ip_pins: String,
     pub db_path: PathBuf,
     pub effort_answer: Effort,
-    /// Knob для батча «Архивариус» (M2); в M1 только читается из env.
-    #[allow(dead_code)]
+    /// Knob для батча «Архивариус» (§6.3: консолидация фактов — effort low).
     pub effort_archive: Effort,
     /// Вероятность добровольного вмешательства в разговор (карта §1.3, 1%).
     pub p_prob: f64,
@@ -67,15 +66,20 @@ pub struct Config {
     pub p_react: f64,
     /// Размер ленты чата, которую храним и читаем из messages (ring-30 у Сыча).
     pub context_size: usize,
-    /// Порог батча «Архивариуса» (20 сообщений); M2.
-    #[allow(dead_code)]
+    /// Порог батча «Архивариуса» (20 сообщений).
     pub buffer_size: usize,
     /// Лимит скачивания медиа через getFile (20 МБ — потолок Telegram).
-    #[allow(dead_code)]
     pub max_media_mb: u32,
-    /// Allowlist доменов для картинок по URL (SSRF-политика); M2.
+    /// Allowlist доменов для картинок по URL (SSRF-политика); M3.
     #[allow(dead_code)]
     pub search_domains_allow: String,
+    /// База DDG html-выдачи; отдельный knob, чтобы приёмка §12.1 могла подменить
+    /// её на битый URL и проверить фолбэк Wikipedia (и тесты гоняют на заглушке).
+    pub search_ddg_base: String,
+    /// База ru.wikipedia.org для REST-summary фолбэка (§7.2).
+    pub search_wiki_base: String,
+    /// Рефлекс делать на каждом N-м ответе (защита бюджета, риск §13.8); 1 = каждый.
+    pub reflex_every: u64,
 }
 
 fn get_str(name: &str) -> anyhow::Result<String> {
@@ -162,7 +166,46 @@ impl Config {
             buffer_size: get_parsed("SYCH_BUFFER_SIZE", 20usize, ">0")?,
             max_media_mb: get_parsed("SYCH_MAX_MEDIA_MB", 20u32, ">0")?,
             search_domains_allow: get_opt_str("SYCH_SEARCH_DOMAINS_ALLOW", ""),
+            search_ddg_base: get_opt_str("SYCH_SEARCH_DDG_BASE", "https://html.duckduckgo.com/html")
+                .trim_end_matches('/')
+                .to_string(),
+            search_wiki_base: get_opt_str("SYCH_SEARCH_WIKI_BASE", "https://ru.wikipedia.org")
+                .trim_end_matches('/')
+                .to_string(),
+            reflex_every: get_parsed("SYCH_REFLEX_EVERY", 1u64, ">=1")?.max(1),
         })
+    }
+
+    /// Рефлекс делать на этом ответе? n — номер ответа (0 = первый).
+    pub fn reflex_due(&self, n: u64) -> bool {
+        (n + 1).is_multiple_of(self.reflex_every)
+    }
+
+    /// Конфиг для тестов: env не читаем (Edition 2024 — `set_var` опасен),
+    /// сети не трогаем, пути — временные. Поля-заглушки помечены явно.
+    #[cfg(test)]
+    pub fn test_value(db_path: std::path::PathBuf) -> Config {
+        Config {
+            telegram_token: "1:x".into(),
+            openai_base_url: "http://127.0.0.1:1".into(),
+            openai_api_keys: vec!["ключ-для-тестов".into()],
+            llm_model: "m".into(),
+            admin_user_id: None,
+            tz: chrono_tz::Europe::Moscow,
+            ip_pins: String::new(),
+            db_path,
+            effort_answer: Effort::None,
+            effort_archive: Effort::Low,
+            p_prob: 0.0,
+            p_react: 0.0,
+            context_size: 30,
+            buffer_size: 20,
+            max_media_mb: 20,
+            search_domains_allow: String::new(),
+            search_ddg_base: "https://html.duckduckgo.com/html".into(),
+            search_wiki_base: "https://ru.wikipedia.org".into(),
+            reflex_every: 1,
+        }
     }
 }
 
@@ -172,9 +215,25 @@ mod tests {
 
     #[test]
     fn effort_parses_known_values() {
+        // env трогать в тестах нельзя (Edition 2024) — конфиг собирают через
+        // Config::test_value, а parse-логику смотрим здесь.
         assert_eq!("none".parse::<Effort>().unwrap().as_str(), "none");
         assert_eq!("LOW".parse::<Effort>().unwrap().as_str(), "low");
         assert_eq!(" medium ".parse::<Effort>().unwrap().as_str(), "medium");
         assert!("ultra".parse::<Effort>().is_err());
+    }
+
+    #[test]
+    fn reflex_knob_cuts_frequency() {
+        let base = Config::test_value(std::env::temp_dir().join("sych-x.db"));
+        assert!(base.reflex_due(0), "reflex_every=1 — рефлекс на каждом ответе");
+        let every2 = Config {
+            reflex_every: 2,
+            ..base.clone()
+        };
+        assert!(!every2.reflex_due(0), "первый ответ пропущен");
+        assert!(every2.reflex_due(1), "второй — рефлекс");
+        assert!(!every2.reflex_due(2));
+        assert!(every2.reflex_due(3));
     }
 }

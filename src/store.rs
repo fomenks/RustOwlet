@@ -286,6 +286,24 @@ enum StoreCmd {
     /// /reset: чистим ленту чата и обнуляем курсор/буфер «Архивариуса» (§4.2).
     ResetChat { chat_id: i64, ack: oneshot::Sender<()> },
     LogLlmCall(Box<LlmCallLog>),
+    /// Кэш выдачи поиска (§7.2): переопределяет запись по тому же ключу.
+    CacheSearch {
+        query: String,
+        hits_json: String,
+        source: String,
+        ts: i64,
+    },
+    /// Пачка профилей из LLM-контуров (§8): кламп по текущему значению происходит
+    /// здесь, внутри транзакции — «проверить и записать» неразделимы. Вместе с
+    /// профилями двигается курсор «Архивариуса» (курсор = Some((to_id, N))).
+    ApplyPatches {
+        chat_id: i64,
+        who: &'static str,
+        max_delta: i64,
+        patches: Vec<(i64, ProfilePatch)>,
+        cursor: Option<(i64, i64)>,
+        ack: oneshot::Sender<()>,
+    },
 }
 
 /// Счётчики «сыч стата» по роли за сутки (§8.3).
@@ -319,12 +337,12 @@ pub struct ProfilePatch {
 }
 
 impl ProfilePatch {
-    /// Дельта репутации от предыдущего значения ограничивается ±20 («законы инерции»,
-    /// prompts.js:96-100), итог — 0..100, facts — усечение до 4000 символов.
-    pub fn clamp(self, prev_relationship: i64) -> Self {
+    /// Законы инерции: итог 0..100, дельта от предыдущего — не больше `max_delta`
+    /// (рефлекс — ±20, `prompts.js:96-100`; батч «Архивариуса» — ±10, `prompts.js:143`).
+    pub fn clamp(self, prev_relationship: i64, max_delta: i64) -> Self {
         let relationship = self.relationship.map(|r| {
             let r = r.clamp(0, 100);
-            let delta = (r - prev_relationship).clamp(-20, 20);
+            let delta = (r - prev_relationship).clamp(-max_delta, max_delta);
             (prev_relationship + delta).clamp(0, 100)
         });
         Self { relationship, ..self }
@@ -334,6 +352,51 @@ impl ProfilePatch {
     pub fn truncated_facts(facts: &str) -> String {
         facts.chars().take(4000).collect()
     }
+}
+
+/// Профиль участника (прочитанный `profiles`) — кормит блок ДОСЬЕ и A.8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    pub user_id: i64,
+    pub real_name: Option<String>,
+    pub facts: String,
+    pub attitude: String,
+    pub relationship: i64,
+}
+
+/// Курсор «Архивариуса» на чат (`dossier_state`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DossierState {
+    pub last_processed_id: i64,
+    pub pending: i64,
+}
+
+/// Один рядок батча для A.4: `[ID:x] Имя: текст` + автор для записи профиля.
+#[derive(Debug, Clone)]
+pub struct ArchiveRow {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub sender_name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveBatch {
+    /// messages.id, до которого включительно разобрали (куда двигать курсор).
+    pub to_id: i64,
+    pub rows: Vec<ArchiveRow>,
+}
+
+const PROFILE_COLS: &str = "user_id, real_name, facts, attitude, relationship";
+
+fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
+    Ok(Profile {
+        user_id: r.get(0)?,
+        real_name: r.get(1)?,
+        facts: r.get(2)?,
+        attitude: r.get(3)?,
+        relationship: r.get(4)?,
+    })
 }
 
 /// Клонируемая ручка на хранилище: отправка писателю + read-only соединение.
@@ -502,6 +565,25 @@ impl Store {
 
     /// Лента чата за топик: последние `limit` сообщений, старые → новые.
     /// Пары («Имя:», текст) — формат истории для промпта («Имя: текст», карта §3.2).
+    /// Последний топик, где юзер мелькал (для рефлекса: ленту читаем по topic_key).
+    pub async fn last_topic_of_user(&self, chat_id: i64, user_id: i64) -> Result<Option<String>> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let t = read
+                .query_row(
+                    "SELECT topic_key FROM messages WHERE chat_id = ?1 AND user_id = ?2
+                     ORDER BY id DESC LIMIT 1",
+                    params![chat_id, user_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            Ok(t)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
     pub async fn history(&self, chat_id: i64, topic_key: &str, limit: usize) -> Result<Vec<(String, String)>> {
         let read = self.read.clone();
         let topic_key = topic_key.to_string();
@@ -600,7 +682,203 @@ impl Store {
             .unwrap_or(0)
     }
 
-    /// Штатная остановка: закрываем канал, ждём дrain писателя (данные уже в WAL).
+    // ---------- Кэш поиска (§7.2) ----------
+
+    /// Сырая строка кэша: (hits_json, source, created_at). TTL решает вызывающий —
+    /// ему же нужен stale-if-error (24 ч) тем же чтением.
+    pub async fn search_cache_row(&self, query: &str) -> Result<Option<(String, String, i64)>> {
+        let read = self.read.clone();
+        let query = query.to_string();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let row = read
+                .query_row(
+                    "SELECT hits_json, source, created_at FROM search_cache WHERE query = ?1",
+                    params![query],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .ok();
+            Ok(row)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Класть в кэш — fire-and-forget: провал кэша не должен тормозить ответ.
+    pub async fn search_cache_put(&self, query: &str, hits_json: &str, source: &str, ts: i64) {
+        let cmd = StoreCmd::CacheSearch {
+            query: query.to_string(),
+            hits_json: hits_json.to_string(),
+            source: source.to_string(),
+            ts,
+        };
+        let _ = self.fire(cmd).await;
+    }
+
+    // ---------- «Архивариус» и профили (§8) ----------
+
+    pub async fn dossier_state(&self, chat_id: i64) -> Result<DossierState> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let st = read.query_row(
+                "SELECT last_processed_id, pending FROM dossier_state WHERE chat_id = ?1",
+                params![chat_id],
+                |r| Ok(DossierState {
+                    last_processed_id: r.get(0)?,
+                    pending: r.get(1)?,
+                }),
+            )?;
+            Ok(st)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Чаты, у которых буфер «Архивариуса» переполнен (для sweep-прохода воркера).
+    pub async fn dossier_ready_chats(&self, min_pending: i64) -> Result<Vec<i64>> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let mut stmt = read.prepare(
+                "SELECT chat_id FROM dossier_state WHERE pending >= ?1 ORDER BY pending DESC",
+            )?;
+            let ids = stmt
+                .query_map(params![min_pending], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            Ok(ids)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Очередь на разбор: сообщения чата после курсора (строгая граница `to_id` —
+    /// что попали в батч, то и разобрано; новые приходящие — уже следующий батч).
+    pub async fn archive_batch(&self, chat_id: i64, limit: usize) -> Result<ArchiveBatch> {
+        let read = self.read.clone();
+        let st = self.dossier_state(chat_id).await?;
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let mut stmt = read.prepare(
+                "SELECT id, user_id, sender_name, text FROM messages
+                 WHERE chat_id = ?1 AND id > ?2 AND user_id IS NOT NULL
+                 ORDER BY id LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(params![chat_id, st.last_processed_id, limit as i64], |r| {
+                    Ok(ArchiveRow {
+                        id: r.get(0)?,
+                        user_id: r.get(1)?,
+                        sender_name: r.get(2)?,
+                        text: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let to_id = rows.last().map(|r| r.id).unwrap_or(st.last_processed_id);
+            Ok(ArchiveBatch { to_id, rows })
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    pub async fn profile(&self, chat_id: i64, user_id: i64) -> Result<Option<Profile>> {
+        let read = self.read.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let p = read
+                .query_row(
+                    &format!("SELECT {PROFILE_COLS} FROM profiles WHERE chat_id = ?1 AND user_id = ?2"),
+                    params![chat_id, user_id],
+                    row_to_profile,
+                )
+                .ok();
+            Ok(p)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Досье участников по id — knownInfo для A.4.
+    pub async fn profiles_of(&self, chat_id: i64, user_ids: &[i64]) -> Result<Vec<Profile>> {
+        let read = self.read.clone();
+        let ids = user_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let mut out = Vec::new();
+            for id in &ids {
+                if let Ok(p) = read
+                    .query_row(
+                        &format!("SELECT {PROFILE_COLS} FROM profiles WHERE chat_id = ?1 AND user_id = ?2"),
+                        params![chat_id, id],
+                        row_to_profile,
+                    )
+                {
+                    out.push(p);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Поиск цели для «расскажи про X» (порт storage.js:268-291): сначала точное
+    /// совпадение username участника чата, затем real_name из досье (без регистра).
+    /// Игла — без «@».
+    pub async fn profile_by_handle(&self, chat_id: i64, needle: &str) -> Result<Option<Profile>> {
+        let read = self.read.clone();
+        let needle = needle.trim().trim_start_matches('@').to_lowercase();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || {
+            let read = read.lock().unwrap();
+            let by_username = read.query_row(
+                "SELECT p.user_id, p.real_name, p.facts, p.attitude, p.relationship
+                 FROM profiles p JOIN users u ON u.user_id = p.user_id
+                 WHERE p.chat_id = ?1 AND lower(u.username) = ?2",
+                params![chat_id, needle],
+                row_to_profile,
+            );
+            if let Ok(p) = by_username {
+                return Ok(Some(p));
+            }
+            let by_real_name = read.query_row(
+                &format!(
+                    "SELECT {PROFILE_COLS} FROM profiles
+                     WHERE chat_id = ?1 AND real_name IS NOT NULL
+                       AND lower(real_name) LIKE '%' || ?2 || '%' LIMIT 1"
+                ),
+                params![chat_id, needle],
+                row_to_profile,
+            );
+            Ok(by_real_name.ok())
+        })
+        .await
+        .context("читатель БД panicked")?
+    }
+
+    /// Записать профили (и, если это батч, двигануть курсор) одной транзакцией.
+    pub async fn apply_patches(
+        &self,
+        chat_id: i64,
+        who: &'static str,
+        max_delta: i64,
+        patches: Vec<(i64, ProfilePatch)>,
+        cursor: Option<(i64, i64)>,
+    ) -> Result<()> {
+        self.send(move |ack| StoreCmd::ApplyPatches {
+            chat_id,
+            who,
+            max_delta,
+            patches,
+            cursor,
+            ack,
+        })
+        .await
+    }
+
+    /// Штатная остановка: закрываем канал, ждём, пока писатель досушит очередь (данные уже в WAL).
     pub async fn shutdown(&self) {
         self.tx.lock().await.take();
         if let Some(handle) = self.writer.lock().await.take() {
@@ -800,6 +1078,84 @@ fn apply_cmd(
                     log.error,
                 ],
             )?;
+        }
+        StoreCmd::CacheSearch { query, hits_json, source, ts } => {
+            tx.execute(
+                "INSERT INTO search_cache (query, hits_json, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(query) DO UPDATE SET
+                     hits_json = excluded.hits_json,
+                     source = excluded.source,
+                     created_at = excluded.created_at",
+                params![query, hits_json, source, ts],
+            )?;
+        }
+        StoreCmd::ApplyPatches {
+            chat_id,
+            who,
+            max_delta,
+            patches,
+            cursor,
+            ack,
+        } => {
+            for (user_id, patch) in patches {
+                // Читаем текущий профиль в той же транзакции: дельта считается от
+                // ровно того значения, под которое пишем (нет гонки batch/reflex).
+                let cur: Option<(Option<String>, String, String, i64)> = tx
+                    .query_row(
+                        "SELECT real_name, facts, attitude, relationship
+                         FROM profiles WHERE chat_id = ?1 AND user_id = ?2",
+                        params![chat_id, user_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .ok();
+                let prev_rel = cur.as_ref().map(|c| c.3).unwrap_or(50);
+                let clamped = patch.clone().clamp(prev_rel, max_delta);
+                let real_name = clamped.real_name.clone().or_else(|| cur.as_ref().and_then(|c| c.0.clone()));
+                let facts = match &clamped.facts {
+                    Some(f) if !f.trim().is_empty() => ProfilePatch::truncated_facts(f),
+                    _ => cur.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
+                };
+                let attitude = match &clamped.attitude {
+                    Some(a) if !a.trim().is_empty() => a.clone(),
+                    _ => cur.as_ref().map(|c| c.2.clone()).unwrap_or_default(),
+                };
+                let relationship = clamped.relationship.unwrap_or(prev_rel);
+                tx.execute(
+                    "INSERT INTO profiles
+                     (chat_id, user_id, real_name, facts, attitude, relationship, updated_by, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                         real_name = excluded.real_name,
+                         facts = excluded.facts,
+                         attitude = excluded.attitude,
+                         relationship = excluded.relationship,
+                         updated_by = excluded.updated_by,
+                         updated_at = excluded.updated_at",
+                    params![
+                        chat_id,
+                        user_id,
+                        real_name,
+                        facts,
+                        attitude,
+                        relationship,
+                        who,
+                        now_unix(),
+                    ],
+                )?;
+            }
+            if let Some((to_id, consumed)) = cursor {
+                // Курсор двигается только вместе с профилем (§8.1): сюда мы дошли,
+                // значит патчи записаны — сообщение «разобрано».
+                tx.execute(
+                    "UPDATE dossier_state SET last_processed_id = ?2,
+                     pending = MAX(pending - ?3, 0) WHERE chat_id = ?1",
+                    params![chat_id, to_id, consumed],
+                )?;
+            }
+            done.push(Box::new(move || {
+                let _ = ack.send(());
+            }));
         }
     }
     Ok(())
@@ -1304,22 +1660,27 @@ mod tests {
 
     #[test]
     fn clamp_rules_per_section_6_4() {
-        // Дельта репутации ограничена ±20, итог 0..100.
+        // Рефлекс: дельта ±20, батч: ±10 (§8.2/prompts.js); итог всегда 0..100.
         let p = ProfilePatch {
             relationship: Some(120),
             ..Default::default()
         };
-        assert_eq!(p.clamp(50).relationship, Some(70));
+        assert_eq!(p.clamp(50, 20).relationship, Some(70));
+        let p = ProfilePatch {
+            relationship: Some(120),
+            ..Default::default()
+        };
+        assert_eq!(p.clamp(50, 10).relationship, Some(60));
         let p = ProfilePatch {
             relationship: Some(-80),
             ..Default::default()
         };
-        assert_eq!(p.clamp(10).relationship, Some(0));
+        assert_eq!(p.clamp(10, 20).relationship, Some(0));
         let p = ProfilePatch {
             relationship: Some(75),
             ..Default::default()
         };
-        assert_eq!(p.clamp(50).relationship, Some(70));
+        assert_eq!(p.clamp(50, 20).relationship, Some(70));
         // facts короче 4000 — без изменений, длиннее — усечение по символам.
         let long = "ф".repeat(5000);
         assert_eq!(ProfilePatch::truncated_facts(&long).chars().count(), 4000);
@@ -1391,6 +1752,69 @@ mod tests {
         assert!(store.is_muted(7, "general").await.unwrap());
         let stats = store.stats_today().await.unwrap();
         assert!(stats.by_role.iter().any(|r| r.role == "answer" && r.ok == 1));
+        store.shutdown().await;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// M2: схемы досье/поиска (profiles, dossier_state, search_cache) переживают
+    /// экспорт/импорт без потерь — приёмочное требование вехи M2.
+    #[tokio::test]
+    async fn export_import_round_trip_with_dossier_and_cache() {
+        let path = temp_db("dump-m2");
+        let store = Store::open(&path, chrono_tz::Europe::Moscow).await.unwrap();
+        for i in 1..=3 {
+            store.ingest(ingested(7, i, &format!("реплика {i}"))).await.unwrap();
+        }
+        store
+            .apply_patches(
+                7,
+                "batch",
+                10,
+                vec![(
+                    42,
+                    ProfilePatch {
+                        real_name: Some("Лёха".into()),
+                        facts: Some("Работает в IT. Любит Rust.".into()),
+                        attitude: Some("свой".into()),
+                        // 50 + 7 = 57: в пределах батч-клампа ±10 — проходит как есть.
+                        relationship: Some(57),
+                    },
+                )],
+                Some((3, 3)),
+            )
+            .await
+            .unwrap();
+        store
+            .search_cache_put(
+                "курс доллара",
+                r#"[{"title":"ЦБ","url":"https://cbr.ru","snippet":"курсы"}]"#,
+                "ddg",
+                1_700_000_000,
+            )
+            .await;
+        // ack этой записи — синхронизация с писателем перед дампом.
+        store.append_bot_reply(7, "general", Some(9), "тук").await.unwrap();
+
+        let dir = path.parent().unwrap();
+        let d1 = dir.join("m2.json");
+        export_db(&path, &d1).unwrap();
+        let b = dir.join("m2-restored.db");
+        import_db(&b, &d1).unwrap();
+        let d2 = dir.join("m2b.json");
+        export_db(&b, &d2).unwrap();
+        assert_eq!(dump_body(&d1), dump_body(&d2), "round-trip M2-таблиц без потерь");
+
+        let restored = Store::open(&b, chrono_tz::Europe::Moscow).await.unwrap();
+        let p = restored.profile(7, 42).await.unwrap().expect("досье после импорта");
+        assert_eq!(p.real_name.as_deref(), Some("Лёха"));
+        assert_eq!(p.relationship, 57);
+        assert_eq!(p.facts, "Работает в IT. Любит Rust.");
+        let st = restored.dossier_state(7).await.unwrap();
+        assert_eq!((st.last_processed_id, st.pending), (3, 0), "курсор тоже в дампе");
+        let cached = restored.search_cache_row("курс доллара").await.unwrap().expect("кэш в дампе");
+        assert_eq!(cached.1, "ddg");
+        assert!(cached.0.contains("cbr.ru"));
+        restored.shutdown().await;
         store.shutdown().await;
         std::fs::remove_dir_all(dir).ok();
     }
