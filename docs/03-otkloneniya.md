@@ -62,9 +62,16 @@ fancy-regex) воспроизводит **фактическое** поведе�
 `reply_parameters`, вместо `disable_web_page_preview` —
 `link_preview_options.is_disabled`. Отправка в `TgSenderImpl` использует новые
 поля (семантика та же, что у Сыча: реплай + превью выключено). Legacy-Markdown
-(`ParseMode::Markdown`) оставлен с `#[allow(deprecated)]`: это догменое
-поведение Сыча (normalизация + raw-fallback), MarkdownV2 сломает формат
+(`ParseMode::Markdown`) оставлен с `#[allow(deprecated)]`: это каноничное
+поведение Сыча (нормализация + raw-fallback), MarkdownV2 сломает формат
 ответов.
+
+Там же: диспетчер собран одним `endpoint` на весь `Update`, а не цепочкой
+`branch(filter_message).endpoint(..).endpoint(..)`. dptree 0.5 при сборке такой
+цепочки паникует «Dead code detected» (считает второй обработчик недостижимым) —
+живой прогон бинаря это и поймал. Фильтрация `UpdateKind::Message` — обычным
+`match` внутри обработчика; семантически то же (бот реагирует только на новые
+сообщения).
 
 ## 3.7 lib + bin вместо чистого bin (§3)
 

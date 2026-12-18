@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use teloxide::dispatching::{Dispatcher, UpdateFilterExt, UpdateHandler};
+use teloxide::dispatching::{Dispatcher, UpdateHandler};
 use teloxide::prelude::Requester;
-use teloxide::types::{Message, Update};
+use teloxide::types::Update;
 use teloxide::Bot;
 use tracing_subscriber::EnvFilter;
 
@@ -183,22 +183,22 @@ async fn run_bot() -> anyhow::Result<()> {
         bot_user_id: me.id.0 as i64,
     });
 
-    // teloxide 0.17: dptree-цепочка. Нас интересуют только новые сообщения
-    // (редактированные не обрабатывались и у Сыча: bot.on('message')).
-    // Всё остальное — trace-строчка в лог.
+    // teloxide 0.17 / dptree: нас интересуют только новые сообщения (редактированные
+    // не обрабатывались и у Сыча: bot.on('message')). Один endpoint на весь апдейт:
+    // цепочка branch+endpoint+endpoint зациклила бы dptree в «Dead code detected»
+    // (второй обработчик по его статической сигнатуре недостижим).
     let msg_ctx = ctx.clone();
-    let handler = teloxide::prelude::dptree::entry().branch(
-        Update::filter_message().endpoint(move |msg: Message| {
-            let ctx = msg_ctx.clone();
-            async move {
-                pipeline::process_message(ctx, msg).await;
-                Ok::<(), anyhow::Error>(())
-            }
-        }),
-    );
-    let handler = handler.endpoint(move |other: Update| {
+    let handler = teloxide::prelude::dptree::entry().endpoint(move |update: Update| {
+        let ctx = msg_ctx.clone();
         async move {
-            tracing::trace!("апдейт без сообщения: update id {}", other.id.0);
+            match update.kind {
+                teloxide::types::UpdateKind::Message(msg) => {
+                    pipeline::process_message(ctx, msg).await;
+                }
+                other => {
+                    tracing::trace!("апдейт без нового сообщения: {other:?}");
+                }
+            }
             Ok::<(), anyhow::Error>(())
         }
     });
@@ -212,7 +212,7 @@ async fn run_bot() -> anyhow::Result<()> {
             tracing::error!("поллинг завершился сам: {r:?}");
         }
         _ = shutdown_signal() => {
-            tracing::info!("сигнал остановки: гасим поллинг и draining писатель");
+            tracing::info!("сигнал остановки: гасим поллинг и осушаем очередь писателя");
         }
     }
     drop(dp);
