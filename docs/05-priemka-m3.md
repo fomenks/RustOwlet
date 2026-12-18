@@ -148,7 +148,26 @@ grep -a "тикер напоминаний" /tmp/opencode/m1-accept/bot.log | ta
 - [ ] Политика не тоньше: редирект в loopback тоже отбивается (проверяется
   юнитами `media::tests::ssrf_*`, живьём — при желании локальным редиректором).
 
-## 7. Экспорт/импорт на M3-схеме
+## 7. JSON-роли после фикса шлюза (§3.27)
+
+Шлюз не варил `response_format: json_object` → `reflex`/`archive`/`parse_reminder`
+отвечали 500. После авто-отключения JSON-режим проверьте живьём:
+
+- [ ] 👤 «сыч напомни завтра в 11:00 созвон» ставит напоминание (в логе — либо
+  чистый вызов, либо warn «шлюз не варит response_format=json_object …», и
+  дальше `напоминание поставлено`).
+- [ ] 20+ сообщений в чат → батч «Архивариуса» пишет профили (в логе нет
+  бесконечных `LLM 5xx: 500 role="archive"`):
+
+  ```bash
+  grep -a "5xx" /tmp/opencode/m1-accept/bot.log | tail -5
+  grep -a "response_format" /tmp/opencode/m1-accept/bot.log | tail -3
+  ```
+
+- [ ] 👤 После ответа бота (рефлекс на каждом `SYCH_REFLEX_EVERY`-м ответе) в
+  логе появляется `рефлекс: новая репутация` вместо `LLM не дала JSON`.
+
+## 8. Экспорт/импорт на M3-схеме
 
 - [ ] Экспорт/импорт переносят `reminders` и `instructions` без потерь —
   покрыто `store::tests::export_import_round_trip_with_dossier_and_cache`.

@@ -41,6 +41,29 @@ impl FromStr for Effort {
     }
 }
 
+/// Отношение к `response_format: {"type":"json_object"}` у шлюза (§6.4).
+/// `Auto` — стартуем с ним и отключаемся при первом же «Unsupported
+/// response_format» (наш LiteLLM живьём 18.12.2026); `Off` — сразу без него;
+/// `Force` — не отключаться никогда (для эндпоинтов, где JSON-режим обязателен).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonMode {
+    Auto,
+    Off,
+    Force,
+}
+
+impl FromStr for JsonMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(JsonMode::Auto),
+            "off" | "no" => Ok(JsonMode::Off),
+            "force" | "on" | "yes" => Ok(JsonMode::Force),
+            other => Err(format!("ожидался auto|off|force, получено «{other}»")),
+        }
+    }
+}
+
 /// Итоговый конфиг процесса. Обязательные поля — как таблица §10.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -59,6 +82,8 @@ pub struct Config {
     pub effort_answer: Effort,
     /// Knob для батча «Архивариус» (§6.3: консолидация фактов — effort low).
     pub effort_archive: Effort,
+    /// Поддержка `response_format: json_object` шлюзом (см. enum JsonMode).
+    pub llm_json_mode: JsonMode,
     /// Вероятность добровольного вмешательства в разговор (карта §1.3, 1%).
     pub p_prob: f64,
     /// Вероятность эмодзи-реакции (7%, порт джокера logic.js:480).
@@ -164,6 +189,7 @@ impl Config {
             db_path: PathBuf::from(get_opt_str("SYCH_DB_PATH", "data/sych.db")),
             effort_answer: get_parsed("SYCH_EFFORT_ANSWER", Effort::None, "none|low|medium")?,
             effort_archive: get_parsed("SYCH_EFFORT_ARCHIVE", Effort::Low, "none|low|medium")?,
+            llm_json_mode: get_parsed("SYCH_LLM_JSON_MODE", JsonMode::Auto, "auto|off|force")?,
             p_prob,
             p_react,
             context_size: get_parsed("SYCH_CONTEXT_SIZE", 30usize, ">0")?,
@@ -202,6 +228,7 @@ impl Config {
             db_path,
             effort_answer: Effort::None,
             effort_archive: Effort::Low,
+            llm_json_mode: JsonMode::Auto,
             p_prob: 0.0,
             p_react: 0.0,
             context_size: 30,

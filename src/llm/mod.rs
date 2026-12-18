@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{Config, Effort};
+use crate::config::{Config, Effort, JsonMode};
 use crate::store::{LlmCallLog, Store};
 
 /// Роли вызовов — значения колонки llm_calls.role (§4.2).
@@ -214,6 +214,12 @@ pub struct LlmClient {
     model: String,
     store: Store,
     breaker: std::sync::Mutex<Breaker>,
+    /// Живой статус «шлюз варит response_format=json_object». Стартовое значение
+    /// даёт knob (auto = верим шлюзу), первое же «Unsupported response_format»
+    /// выключает флаг до конца жизни процесса.
+    json_object_ok: std::sync::atomic::AtomicBool,
+    /// knob «force» — не отключать json_object никогда (даже при 5xx).
+    json_object_forced: bool,
 }
 
 impl LlmClient {
@@ -229,6 +235,8 @@ impl LlmClient {
                 recent_failures: VecDeque::new(),
                 open_until: None,
             }),
+            json_object_ok: std::sync::atomic::AtomicBool::new(cfg.llm_json_mode != JsonMode::Off),
+            json_object_forced: cfg.llm_json_mode == JsonMode::Force,
         }
     }
 
@@ -236,8 +244,21 @@ impl LlmClient {
         &self.model
     }
 
-    /// Готовит JSON запроса (в чистом виде — чтобы моки и warmup не тащили транспорт).
+    /// Чистый wire без флага поддержки — только для тестов формы запроса
+    /// (боевой путь всегда идёт через `wire_with`).
+    #[cfg(test)]
     fn wire(req: &ChatRequest, model: &str) -> WireRequest {
+        Self::wire_with(req, model, true)
+    }
+
+    /// То же, но с решением про `response_format`. Наш LiteLLM-шлюз (пойман
+    /// живьём 18.12.2026) отвечает 500 «Unsupported response_format type -
+    /// json_object» на модели, которая его не варит: молчать с мёртвыми
+    /// reflex/archive/parseReminder дороже, чем потерять аппаратный JSON-режим.
+    /// При таком 5xx флаг гасится до конца процесса и дальше летим без
+    /// response_format — промпты JSON-ролей требуют JSON словами, а
+    /// `roles::json::extract_json` вытаскивает объект из любой обёртки (§6.4).
+    fn wire_with(req: &ChatRequest, model: &str, json_object_ok: bool) -> WireRequest {
         let mut messages = Vec::with_capacity(2);
         if let Some(sys) = &req.system {
             messages.push(WireMessage {
@@ -262,7 +283,7 @@ impl LlmClient {
             max_tokens: req.max_tokens,
             temperature: req.temperature,
             reasoning_effort: Some(req.effort.as_str()),
-            response_format: if req.json_mode {
+            response_format: if req.json_mode && json_object_ok {
                 // Сериализуется как {"type":"json_object"} (проверено В.1).
                 Some("json_object")
             } else {
@@ -337,6 +358,16 @@ impl LlmClient {
     }
 }
 
+/// Ответ шлюза про неподдерживаемый response_format (формулировки разные:
+/// «Unsupported response_format type», «response_format is not supported»,
+/// «json_object is not supported» — ловим по обоим маркерам).
+fn json_object_rejected(body: &str) -> bool {
+    let b = body.to_lowercase();
+    let mentions = b.contains("response_format") || b.contains("json_object");
+    let rejects = b.contains("unsupported") || b.contains("not supported") || b.contains("not support");
+    mentions && rejects
+}
+
 impl Llm for LlmClient {
     fn ask(self: Arc<Self>, req: ChatRequest) -> AskFuture {
         Box::pin(async move {
@@ -344,9 +375,14 @@ impl Llm for LlmClient {
                 return Err(LlmError::CircuitOpen);
             }
             let url = format!("{}/chat/completions", self.base_url);
-            let body = serde_json::to_string(&Self::wire(&req, &self.model))
-                .expect("WireRequest сериализуется всегда");
             let timeout = request_timeout(req.role);
+            // Тело пересобираем на каждой попытке: флаг поддержки json_object
+            // мог погаснуть прямо в этом цикле (первый 5xx от шлюза).
+            let body_for = |me: &Self| -> String {
+                let ok = me.json_object_ok.load(Ordering::Relaxed) || me.json_object_forced;
+                serde_json::to_string(&Self::wire_with(&req, &me.model, ok))
+                    .expect("WireRequest сериализуется всегда")
+            };
 
             let mut last_err = String::from("неизвестная ошибка");
             for attempt in 0..ATTEMPTS {
@@ -357,6 +393,7 @@ impl Llm for LlmClient {
                     self.next_key.fetch_add(1, Ordering::Relaxed) % self.keys.len()
                 };
                 let started = Instant::now();
+                let body = body_for(&self);
                 let resp = self
                     .http
                     .post(&url)
@@ -401,7 +438,33 @@ impl Llm for LlmClient {
                 }
 
                 if status.is_server_error() {
-                    last_err = format!("HTTP {}", status.as_u16());
+                    // Текст ошибки читаем: в нём ответ шлюза про неподдерживаемый
+                    // response_format, и вообще без него 5xx диагностируется вслепую.
+                    let detail = resp
+                        .text()
+                        .await
+                        .unwrap_or_default()
+                        .chars()
+                        .take(400)
+                        .collect::<String>();
+                    if req.json_mode
+                        && !self.json_object_forced
+                        && self.json_object_ok.load(Ordering::Relaxed)
+                        && json_object_rejected(&detail)
+                    {
+                        self.json_object_ok.store(false, Ordering::Relaxed);
+                        tracing::warn!(
+                            role = req.role.as_str(),
+                            "шлюз не варит response_format=json_object — переключаемся без него (SYCH_LLM_JSON_MODE)"
+                        );
+                        // Пробуем сразу же, без бэк-оффа: это не лаг, а формат запроса.
+                        continue;
+                    }
+                    last_err = format!(
+                        "HTTP {}{}",
+                        status.as_u16(),
+                        if detail.is_empty() { String::new() } else { format!(": {}", detail.trim()) }
+                    );
                     self.log_attempt(&req, key_idx, false, Some(status.as_u16() as i64), None, None, latency, Some(&last_err));
                     tracing::warn!(role = req.role.as_str(), attempt, "LLM 5xx: {}", status.as_u16());
                     if attempt + 1 < ATTEMPTS {
@@ -468,6 +531,41 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_object_rejected_uznayet_verdict_shlyuza() {
+        // Дословный ответ нашего LiteLLM от 18.12.2026.
+        let litellm = r#"{"error":{"message":"litellm.APIConnectionError: OpenAIException - Unsupported response_format type - json_object"}}"#;
+        assert!(json_object_rejected(litellm));
+        assert!(json_object_rejected("response_format is not supported by this model"));
+        // Обычные 5xx (лаг, перегруз) JSON-режим гасить не должны.
+        assert!(!json_object_rejected("upstream timeout"));
+        assert!(!json_object_rejected("rate limit exceeded"));
+        assert!(
+            !json_object_rejected("model json_object loaded successfully"),
+            "упоминание без отказа — не сигнал к отключению"
+        );
+    }
+
+    #[test]
+    fn bez_response_format_kogda_flag_pogashen() {
+        let req = ChatRequest {
+            json_mode: true,
+            ..ChatRequest::new(Role::Reflex, "j".into(), None)
+        };
+        assert_eq!(
+            serde_json::to_value(LlmClient::wire_with(&req, "m", false))
+                .unwrap()
+                .get("response_format"),
+            None,
+            "с погашенным флагом JSON-режим в запросе не участвует"
+        );
+        assert_eq!(
+            serde_json::to_value(LlmClient::wire_with(&req, "m", true)).unwrap()["response_format"],
+            "json_object",
+            "с флагом — как договорились протоколом В.1"
+        );
+    }
 
     #[test]
     fn wire_omits_absent_fields() {

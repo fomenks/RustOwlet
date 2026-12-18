@@ -226,6 +226,7 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         db_path: path,
         effort_answer: Effort::None,
         effort_archive: Effort::Low,
+        llm_json_mode: sych_rs::config::JsonMode::Auto,
         p_prob,
         p_react: 0.0,
         context_size: 30,
