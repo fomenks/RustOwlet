@@ -16,7 +16,8 @@ path = "src/main.rs"
 # teloxide без default-фич (они тянут native-tls/OpenSSL), только rustls.
 [dependencies]
 teloxide = { version = "0.17", default-features = false, features = ["macros", "rustls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+# bash-блоки навыков (exec:true) гоняем через tokio::process — фича process.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rusqlite_migration = "2"

@@ -13,6 +13,10 @@ const COIN: &str = r"(монетк|кинь|брось|подбрось|подк
 const RANGE: &str = r"(\d+)-(\d+)";
 const WHO: &str = r"(?:кто|кого)\s+(?:из нас|тут|здесь|в чате|сегодня)";
 const WHO_BARE: &str = r"сыч\W+кто\??$";
+/// Навыки (спека): фразы создания/удаления. Текст приходит уже в нижнем
+/// регистре (контракт detect); `(?s)` — многострочная просьба автора.
+const SKILL_CREATE: &str = r"(?:создай навык|придумай навык|научись)\s*:?\s*(?s)(.+)";
+const SKILL_DELETE: &str = r"удали навык\s+(\S+)";
 
 const I_MAIN: usize = 0;
 const I_ABOUT: usize = 1;
@@ -20,11 +24,13 @@ const I_COIN: usize = 2;
 const I_RANGE: usize = 3;
 const I_WHO: usize = 4;
 const I_WHO_BARE: usize = 5;
+const I_SKILL_CREATE: usize = 6;
+const I_SKILL_DELETE: usize = 7;
 
 fn re(idx: usize) -> &'static FancyRegex {
-    static CACHE: std::sync::OnceLock<[FancyRegex; 6]> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<[FancyRegex; 8]> = std::sync::OnceLock::new();
     let all = CACHE.get_or_init(|| {
-        [MAIN_TRIGGER, ABOUT, COIN, RANGE, WHO, WHO_BARE].map(|p| {
+        [MAIN_TRIGGER, ABOUT, COIN, RANGE, WHO, WHO_BARE, SKILL_CREATE, SKILL_DELETE].map(|p| {
             FancyRegex::new(p).expect("регулярка из константы компилируется")
         })
     });
@@ -59,6 +65,11 @@ pub enum Trigger {
     Number(i64, i64),
     /// «кто из нас/тут/…», голое «сыч кто» — M3.
     Who,
+    /// «сыч создай|придумай навык …», «сыч научись …» — спека «Навыки».
+    /// В конвейере съедается только админом; приоритет перед развлекалкой.
+    SkillCreate(String),
+    /// «сыч удали навык <name>» — спека «Навыки».
+    SkillDelete(String),
 }
 
 /// Все совпавшие триггеры в приоритетном порядке Сыча (первым идёт победитель).
@@ -71,6 +82,21 @@ pub fn detect(clean_lower: &str, is_direct: bool) -> Vec<Trigger> {
     }
     if is_direct && (clean_lower.contains("напомни") || clean_lower.contains("напоминай")) {
         out.push(Trigger::Remind);
+    }
+    // Навыки: при обращении и до развлекухи (порядок объявления = приоритет).
+    if is_direct {
+        if let Some(cap) = re(I_SKILL_DELETE).captures(clean_lower).ok().flatten() {
+            let name = cap[1].trim_matches(&['"', '\'', '?', '!', '.', ','][..]).to_string();
+            if !name.is_empty() {
+                out.push(Trigger::SkillDelete(name));
+            }
+        }
+        if let Some(cap) = re(I_SKILL_CREATE).captures(clean_lower).ok().flatten() {
+            let request = cap[1].trim().to_string();
+            if !request.is_empty() {
+                out.push(Trigger::SkillCreate(request));
+            }
+        }
     }
     let has_word = has_trigger_word(clean_lower);
     if has_word {
@@ -187,6 +213,30 @@ mod tests {
         // Фичи-ветки требуют триггер-слово (logic.js:420).
         let d = detect("расскажи про петю", false);
         assert!(!d.iter().any(|t| matches!(t, Trigger::About(_))));
+    }
+
+    #[test]
+    fn skill_phrases_are_detected_with_priority() {
+        let d = detect("сыч создай навык: по фразе «посчитай ворон» отвечать сколько ворон сядет на забор", true);
+        assert_eq!(
+            d[0],
+            Trigger::SkillCreate("по фразе «посчитай ворон» отвечать сколько ворон сядет на забор".into()),
+            "создание — первым идёт, до развлекухи"
+        );
+
+        let d = detect("сыч научись считать ворон", true);
+        assert_eq!(d[0], Trigger::SkillCreate("считать ворон".into()));
+
+        let d = detect("Сыч ПРИДУМАЙ НАВЫК   шутить про понедельники".to_lowercase().as_str(), true);
+        assert_eq!(d[0], Trigger::SkillCreate("шутить про понедельники".into()));
+
+        let d = detect("сыч удали навык ravens?", true);
+        assert_eq!(d[0], Trigger::SkillDelete("ravens".into()));
+
+        // Пустая просьба — не триггер (уйдёт в общий ответ, как у Сыча с мусором).
+        assert!(!detect("сыч создай навык", true).iter().any(|t| matches!(t, Trigger::SkillCreate(_))));
+        // Без обращения фразы не работают.
+        assert!(detect("создай навык считать ворон", false).is_empty());
     }
 
     #[test]

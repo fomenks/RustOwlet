@@ -36,6 +36,8 @@ pub enum Role {
     Reflex,
     ParseReminder,
     SearchGate,
+    /// Автор навыка (спека skills): выдаёт полный текст SKILL.md, effort medium.
+    SkillsAuthor,
 }
 
 impl Role {
@@ -51,6 +53,7 @@ impl Role {
             Role::Reflex => "reflex",
             Role::ParseReminder => "parse_reminder",
             Role::SearchGate => "search_gate",
+            Role::SkillsAuthor => "skills_author",
         }
     }
 }

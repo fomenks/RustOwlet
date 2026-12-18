@@ -17,6 +17,7 @@ use crate::media::{self, Prepared, VisionKind};
 use crate::persona;
 use crate::reminders;
 use crate::search;
+use crate::skills;
 use crate::stats;
 use crate::store::{Ingested, Store};
 use crate::tg::{self, OutMsg, TgSender};
@@ -36,6 +37,8 @@ pub struct Ctx {
     /// Общий генератор жребиев (монетка/число/«кто из нас»/1%/7%): в бою seeded
     /// от ОС, в тестах — детерминированный (приёмка M3 «детерминированный rng»).
     pub rng: Arc<std::sync::Mutex<rand::rngs::StdRng>>,
+    /// Кэш каталога навыков со сменой по fingerprint (спека «Навыки»).
+    pub skills: Arc<skills::SkillCache>,
 }
 
 impl Ctx {
@@ -284,6 +287,13 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     // [19] Остальные триггеры Сыча: About — досье-веткой ниже (M2), Stata — выше.
     // Остальные обработчики — под [19.6].
 
+    // [19.4] Навыки: «сыч создай навык …» / «сыч удали навык X» — до досье и
+    // развлекухи (приоритет спеки). Доступно только ADMIN_USER_ID; без него
+    // ветка спит (деградация §10), не-админу — вежливый отказ в характере.
+    if let Some(answer) = skills_branch(ctx, &msg, &detected, chat_id).await {
+        return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
+    }
+
     // [19.5] Досье-ответы (M2, A.8): «сыч кто я?» и «расскажи про X» идут через
     // профиль, а не через болтовню с personalInfo (требование вехи; карта §4.2).
     if is_direct {
@@ -476,6 +486,13 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     let personal_info =
         dossier::personal_info_with_instruction(sender_profile.as_ref(), &instruction);
 
+    // Навыки (спека «Навыки»): hot-reload по fingerprint перед каждой сборкой
+    // промпта; блок встаёт после search_block перед репликой (см. prompts).
+    // Совпавшие exec-навыки исполняются здесь же — до отправки запроса модели.
+    let skills_snapshot = ctx.skills.snapshot(&ctx.cfg.skills_path);
+    let sender_is_admin = ctx.cfg.admin_user_id.is_some() && sender_uid == ctx.cfg.admin_user_id;
+    let skills_block = skills::injection_block(&ctx.cfg, &skills_snapshot, &prompt_text, sender_is_admin).await;
+
     let answer_ctx = AnswerCtx {
         chat_id,
         sender_name: &msg.from.as_ref().map(|u| u.first_name.clone()).unwrap_or_else(|| "Unknown".into()),
@@ -485,6 +502,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         history_block: &history_block,
         personal_info: &personal_info,
         search_block: &search_block,
+        skills_block: &skills_block,
         parts,
         budget,
     };
@@ -504,6 +522,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
             history_block: &history_block,
             personal_info: &personal_info,
             search_block: "",
+            skills_block: &skills_block,
             parts: Vec::new(),
             budget: AnswerBudget::Dialog,
         };
@@ -548,6 +567,38 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
 
     drop(typing);
     Ok(())
+}
+
+/// Ветка создания/удаления навыков (спека «Навыки»). Some(текст) — ветка
+/// съела сообщение; None — спит (ADMIN_USER_ID не задан или триггера нет).
+async fn skills_branch(ctx: &Arc<Ctx>, msg: &Message, detected: &[triggers::Trigger], chat_id: i64) -> Option<String> {
+    let admin = ctx.cfg.admin_user_id?; // не задан — ветка спит (деградация §10)
+    let t = detected.iter().find(|t| matches!(t, triggers::Trigger::SkillCreate(_) | triggers::Trigger::SkillDelete(_)))?;
+    if msg.from.as_ref().map(|u| u.id.0 as i64) != Some(admin) {
+        tracing::info!("команда навыков от не-админа — вежливый отказ");
+        return Some(skills::denied());
+    }
+    let snap = ctx.skills.snapshot(&ctx.cfg.skills_path);
+    let answer = match t {
+        triggers::Trigger::SkillCreate(request) => {
+            match skills::create_skill(&ctx.llm, &ctx.cfg, &snap, request, chat_id).await {
+                Ok(created) => skills::created_card(&created),
+                Err(reason) => {
+                    tracing::warn!("создание навыка не удалось: {reason}");
+                    skills::failed_line(&reason)
+                }
+            }
+        }
+        triggers::Trigger::SkillDelete(name) => match skills::delete_skill(&ctx.cfg.skills_path, &snap, name) {
+            Ok(()) => skills::deleted_card(name),
+            Err(reason) => {
+                tracing::warn!("удаление навыка не удалось: {reason}");
+                skills::failed_line(&reason)
+            }
+        },
+        _ => return None,
+    };
+    Some(answer)
 }
 
 /// «Сыч кто я?» / «кто я такой» — порт намерения ветки «досье» (карта §1.2:
@@ -777,6 +828,13 @@ async fn handle_command(
                     reply(format!("🤝 {reason}")).await;
                 }
             }
+            Some(())
+        }
+        "/skills" => {
+            // Дерево навыков со статусами ✓/✗ (спека «Навыки»); snapshot — с
+            // hot-reload, свежий скан вложений виден сразу.
+            let snap = ctx.skills.snapshot(&ctx.cfg.skills_path);
+            reply(skills::render_tree(&snap)).await;
             Some(())
         }
         "/mute" => {

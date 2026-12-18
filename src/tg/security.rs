@@ -343,6 +343,7 @@ mod tests {
             http: reqwest::Client::new(),
             answers: AtomicU64::new(0),
             rng: Arc::new(Mutex::new(rand::rngs::StdRng::seed_from_u64(1))),
+            skills: crate::skills::SkillCache::new(),
         })
     }
 

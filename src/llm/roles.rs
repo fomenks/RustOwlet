@@ -20,6 +20,8 @@ const MAX_TOKENS_GATE: u32 = 700;
 const MAX_TOKENS_JSON: u32 = 800;
 /// Потолок после удвоения при finish_reason=length (§6.3).
 const MAX_TOKENS_CEILING: u32 = 3000;
+/// Автор навыка (спека skills): SKILL.md ≤12 KiB, с запасом хватает 1600.
+const MAX_TOKENS_SKILL_AUTHOR: u32 = 1600;
 
 /// Чем «тяжёлый» ответ: обычная болтовня — knob effort_answer; поиск/документы
 /// и видео — effort low + повышенные токены (таблица §6.3).
@@ -62,6 +64,8 @@ pub struct AnswerCtx<'a> {
     pub personal_info: &'a str,
     /// Блок «=== РЕЗУЛЬТАТЫ ПОИСКА ===» (§7.3); пустая строка — поиска не было.
     pub search_block: &'a str,
+    /// Блок «=== НАВЫКИ ===» (спека skills); пустая строка — блока нет.
+    pub skills_block: &'a str,
     /// Media-части (фото/стикер/видео) — content-массив вместо строки (§5.2).
     pub parts: Vec<serde_json::Value>,
     /// Ставки токенов/effort (таблица §6.3).
@@ -93,6 +97,7 @@ pub async fn answer(llm: &Arc<dyn Llm>, cfg: &Config, ctx: &AnswerCtx<'_>) -> Re
         history: ctx.history_block,
         personal_info: ctx.personal_info,
         search_block: ctx.search_block,
+        skills_block: ctx.skills_block,
     });
 
     // Media-ответ: content-массив — сначала промпт текстовой частью, затем
@@ -326,6 +331,42 @@ pub async fn describe(
 }
 
 // ---------- Роли вехи M3 ----------
+
+/// Автор навыка (спека «Навыки»): выдаёт полный текст SKILL.md. Отдельная
+/// ставка таблицы §6.3: role=skills_author, effort medium, json_mode НЕ
+/// используется — шлюз не варит response_format, текст валидирует skills.rs.
+/// Учёт в llm_calls — общий для всех ролей (LlmClient пишет каждую попытку).
+pub async fn author_skill(llm: &Arc<dyn Llm>, prompt: String, chat_id: i64) -> Result<String, LlmError> {
+    let req = ChatRequest {
+        role: Role::SkillsAuthor,
+        system: Some(prompts::SYSTEM.to_string()),
+        user: prompt,
+        parts: Vec::new(),
+        max_tokens: MAX_TOKENS_SKILL_AUTHOR,
+        effort: Effort::Medium,
+        temperature: Some(0.3),
+        json_mode: false,
+        chat_id: Some(chat_id),
+    };
+    let outcome = llm.clone().ask(req).await?;
+    // SKILL.md — файл, а не реплика чата: clean_reply здесь нельзя (он вырезает
+    // все fence'ы, а по наличию ```bash в ответе skills.rs отвергает exec-навыки).
+    // Снимаем только внешнюю ограду, если модель обернула файл целиком.
+    let text = unwrap_reply_fences(&outcome.text);
+    if text.is_empty() {
+        return Err(LlmError::Empty);
+    }
+    Ok(text)
+}
+
+/// Срезать outer fence (```...``` вокруг всего ответа), сохранив внутреннее
+/// содержимое дословно — в отличие от clean_reply, который вырезает fence'ы везде.
+fn unwrap_reply_fences(text: &str) -> String {
+    let t = text.trim();
+    let Some(rest) = t.strip_prefix("```") else { return t.to_string() };
+    let rest = rest.split_once('\n').map(|(_, r)| r).unwrap_or("");
+    rest.strip_suffix("```").unwrap_or(rest).trim().to_string()
+}
 
 /// Allowlist эмодзи-реакций — дословный порт массива ai.js:313 (тот же набор
 /// принимает Bot API для обычных ботов; составные ZWJ-последовательности
@@ -588,6 +629,7 @@ mod tests {
             history_block: history,
             personal_info: "",
             search_block: "",
+            skills_block: "",
             parts: Vec::new(),
             budget: AnswerBudget::default(),
         }

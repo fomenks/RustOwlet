@@ -175,6 +175,9 @@ async fn run_bot() -> anyhow::Result<()> {
 
     // 6. Конвейер + поллинг; остановка по SIGTERM/SIGINT с drain-ом писателя.
     let tg: Arc<dyn TgSender> = Arc::new(TgSenderImpl { bot: bot.clone() });
+    // Навыки: прогрев кэша первым сканом при старте (нет каталога — warn, пустой
+    // набор, не падение; далее hot-reload по fingerprint на каждой сборке промпта).
+    let skills_cache = sych_rs::skills::warm(&cfg.skills_path);
     let ctx = Arc::new(Ctx {
         cfg: cfg.clone(),
         store: store.clone(),
@@ -184,6 +187,7 @@ async fn run_bot() -> anyhow::Result<()> {
         http: http.clone(),
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: std::sync::Arc::new(std::sync::Mutex::new(rand_rng_seed())),
+        skills: skills_cache,
     });
 
     // Фоновый «Архивариус» (M2, §8.1): тикер 60 с, батчи по 20 сообщений.

@@ -79,6 +79,9 @@ pub struct MainChatParams<'a> {
     pub personal_info: &'a str,
     /// Блок «=== РЕЗУЛЬТАТЫ ПОИСКА ===» (§7.3); пустая строка — поиска не было.
     pub search_block: &'a str,
+    /// Блок «=== НАВЫКИ ===» (спека skills); пустая строка — навыков нет/не видно.
+    /// Вставляется после search_block перед репликой; A.2 иначе не тронут.
+    pub skills_block: &'a str,
 }
 
 /// Шаблон на каждый ответ — A.2, структура и текст 1-в-1.
@@ -119,7 +122,7 @@ pub fn main_chat(p: &MainChatParams<'_>) -> String {
 {history}
 =====================================================
 
-{search_block}{personal_info}
+{search_block}{skills_block}{personal_info}
 
 {sender}: {message}"#,
         time = p.time,
@@ -129,6 +132,7 @@ pub fn main_chat(p: &MainChatParams<'_>) -> String {
         reply_context = p.reply_context,
         history = p.history,
         search_block = p.search_block,
+        skills_block = p.skills_block,
         personal_info = p.personal_info,
     )
 }
@@ -401,6 +405,7 @@ mod tests {
             history: "Васян: сыч привет",
             personal_info: "",
             search_block: "",
+            skills_block: "",
         };
         let t = main_chat(&p);
         assert!(t.contains("=== СИНХРОНИЗАЦИЯ ВРЕМЕНИ ==="));
@@ -409,6 +414,31 @@ mod tests {
         assert!(t.contains("Васян: сыч привет"));
         let p2 = MainChatParams { spontaneous: true, ..p };
         assert!(main_chat(&p2).contains("РЕЖИМ: Вмешательство (короткая реплика)"));
+    }
+
+    #[test]
+    fn skills_block_sits_after_search_before_reply() {
+        let p = MainChatParams {
+            time: "пятница, 18.12.2026 11:30",
+            spontaneous: false,
+            sender_name: "Васян",
+            user_message: "сыч посчитай ворон",
+            reply_context: "",
+            history: "",
+            personal_info: "ПИ",
+            search_block: "ПОИСК-БЛОК",
+            skills_block: "НАВЫК-БЛОК",
+        };
+        let t = main_chat(&p);
+        let (a, b, c, d) = (
+            t.find("ПОИСК-БЛОК").unwrap(),
+            t.find("НАВЫК-БЛОК").unwrap(),
+            t.find("ПИ").unwrap(),
+            t.find("Васян: сыч посчитай ворон").unwrap(),
+        );
+        assert!(a < b && b < c && c < d, "порядок: поиск → навыки → досье → реплика");
+        let bare = MainChatParams { skills_block: "", ..p };
+        assert!(!main_chat(&bare).contains("НАВЫК"), "пустой блок не добавляет мусора");
     }
 
     #[test]

@@ -356,6 +356,7 @@ mod tests {
             http: reqwest::Client::new(),
             answers: AtomicU64::new(0),
             rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(42))),
+            skills: crate::skills::SkillCache::new(),
         })
     }
 
@@ -627,6 +628,7 @@ mod tests {
             http: reqwest::Client::new(),
             answers: AtomicU64::new(0),
             rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(1))),
+            skills: crate::skills::SkillCache::new(),
         });
         let ok = handle(
             &ctx,

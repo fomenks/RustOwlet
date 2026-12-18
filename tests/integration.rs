@@ -243,6 +243,16 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
             "sych-it-instructions-{}.json",
             std::process::id()
         )),
+        // Каталог навыков: по умолчанию заведомо пуст (сценарии skills
+        // подставляют свой временный каталог явно).
+        skills_path: std::env::temp_dir().join(format!(
+            "sych-it-skills-{}.absent",
+            std::process::id()
+        )),
+        // Exec в интеграции включён: bash исполняется только у fixture-навыков
+        // с exec:true, которых в прочих сценариях нет.
+        skill_exec: true,
+        skill_exec_timeout: 10,
     }
 }
 
@@ -282,6 +292,7 @@ async fn mk_ctx_full(
         http: reqwest::Client::new(),
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: seeded_rng(),
+        skills: sych_rs::skills::SkillCache::new(),
     })
 }
 
@@ -571,6 +582,7 @@ async fn history_survives_restart_pipeline_level() {
         http: reqwest::Client::new(),
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: seeded_rng(),
+        skills: sych_rs::skills::SkillCache::new(),
     });
     pipeline::process_message(ctx2.clone(), text_msg(3, "сыч что я говорил?")).await;
     let user_prompt = llm2
@@ -854,3 +866,235 @@ async fn dm_commands_answer_without_trigger() {
     ctx.store.shutdown().await;
 }
 
+
+// ---------- Подсистема «Навыки» (спека skills) через весь конвейер ----------
+
+/// Валидный навык для fixture-каталогов.
+const RAVENS_MD: &str = "---\nname: ravens\ndescription: считать ворон по запросу\ntrigger: ворон\n---\nОтвечай, сколько ворон сядет на забор — назови число жребием.\n";
+
+fn skills_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sych-it-skills-{}-{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn plant_skill(dir: &std::path::Path, rel: &str, md: &str) {
+    let d = dir.join(rel);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("SKILL.md"), md).unwrap();
+}
+
+/// ЛС админа: чат id == ADMIN_USER_ID — security-протокол молчит, ветка чистая.
+fn admin_dm(message_id: i64, admin: i64, text: &str) -> Message {
+    msg(json!({
+        "message_id": message_id,
+        "date": Utc::now().timestamp(),
+        "chat": {"id": admin, "type": "private", "first_name": "Хозяин"},
+        "from": user(admin),
+        "text": text,
+    }))
+}
+
+async fn mk_ctx_skills(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>, admin: Option<i64>) -> (Arc<Ctx>, PathBuf) {
+    let path = db_path(tag);
+    let _ = std::fs::remove_file(&path);
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(&lock_os));
+    let store = Store::open(&path, chrono_tz::Europe::Moscow).await.expect("временная БД");
+    let mut cfg = test_config(path.clone(), 0.0);
+    cfg.admin_user_id = admin;
+    let dir = skills_dir(tag);
+    cfg.skills_path = dir.clone();
+    let ctx = Arc::new(Ctx {
+        cfg: Arc::new(cfg),
+        store,
+        llm,
+        tg,
+        bot_user_id: BOT_ID,
+        http: reqwest::Client::new(),
+        answers: std::sync::atomic::AtomicU64::new(0),
+        rng: seeded_rng(),
+        skills: sych_rs::skills::SkillCache::new(),
+    });
+    (ctx, dir)
+}
+
+/// «сыч создай навык: …» от админа: роль skills_author отдала SKILL.md — файл
+/// встал в каталог, ответ — карточка в характере.
+#[tokio::test]
+async fn skill_create_by_admin_writes_skill_file() {
+    let admin = 4242;
+    let llm = MockLlm::new(&[("skills_author", &[RAVENS_MD])]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("skill-create", llm.clone(), tg.clone(), Some(admin)).await;
+
+    pipeline::process_message(
+        ctx.clone(),
+        admin_dm(1, admin, "сыч создай навык: по фразе «посчитай ворон» отвечать сколько ворон сядет на забор"),
+    )
+    .await;
+
+    let file = dir.join("custom/ravens/SKILL.md");
+    assert!(file.is_file(), "навык записан в каталог");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("name: ravens"));
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 1, "только карточка: {texts:?}");
+    assert!(texts[0].contains("Научился") && texts[0].contains("ravens"), "{texts:?}");
+    assert_eq!(llm.count_asked("skills_author"), 1);
+    let asked = llm.asked_requests();
+    assert_eq!(asked[0].role, Role::SkillsAuthor);
+    assert_eq!(asked[0].effort, Effort::Medium, "ставка таблицы §6.3");
+    assert!(!asked[0].json_mode, "шлюз json_object не варит — без него");
+    assert_eq!(llm.count_asked("answer"), 0, "ветка не трогает общий ответ");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Тот же запрос от чужого — вежливый отказ в характере, LLM-автор не дёргается.
+#[tokio::test]
+async fn skill_create_denied_for_non_admin() {
+    let admin = 4242;
+    let llm = MockLlm::new(&[("skills_author", &[RAVENS_MD])]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("skill-deny", llm.clone(), tg.clone(), Some(admin)).await;
+
+    pipeline::process_message(
+        ctx.clone(),
+        text_msg(1, "сыч создай навык: считать ворон"),
+    )
+    .await;
+
+    let to_chat: Vec<String> = tg
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.chat_id == -1001)
+        .map(|m| m.text.clone())
+        .collect();
+    assert_eq!(to_chat.len(), 1, "отказ одним сообщением: {to_chat:?}");
+    assert!(to_chat[0].contains("хозяин") || to_chat[0].contains("админ"), "отказ в характере: {}", to_chat[0]);
+    assert_eq!(llm.count_asked("skills_author"), 0);
+    assert!(!dir.join("custom").exists(), "файл не создан");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// «сыч удали навык ravens» от админа — директория навыка удалена.
+#[tokio::test]
+async fn skill_delete_by_admin_removes_directory() {
+    let admin = 4242;
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("skill-del", llm.clone(), tg.clone(), Some(admin)).await;
+    plant_skill(&dir, "birds/ravens", RAVENS_MD);
+
+    pipeline::process_message(ctx.clone(), admin_dm(1, admin, "сыч удали навык ravens")).await;
+
+    assert!(!dir.join("birds/ravens").exists(), "директория навыка удалена");
+    let texts = tg.texts();
+    assert!(texts.last().unwrap().contains("ravens") && texts.last().unwrap().contains("удалён"), "{texts:?}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// /skills — дерево со статусами; пустой каталог — честная пустота, не паника.
+#[tokio::test]
+async fn skills_slash_command_lists_tree() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("skill-list", llm.clone(), tg.clone(), None).await;
+    plant_skill(&dir, "birds/ravens", RAVENS_MD);
+    plant_skill(&dir, "off", "---\nname: sleepy\ndescription: спящий навык\nenabled: false\n---\nт");
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "/skills")).await;
+
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].contains("✓ birds/ravens"), "деревцо со статусом: {}", texts[0]);
+    assert!(texts[0].contains("✗"), "отключённый со статусом ✗");
+
+    // Пустой каталог — тоже ответ.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    pipeline::process_message(ctx.clone(), text_msg(2, "/skills")).await;
+    assert!(tg.texts().last().unwrap().contains("Ни одного") || tg.texts().last().unwrap().contains("пока ни одного"));
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Совпал триггер — блок «=== НАВЫКИ ===» с телом и правилом молчания едет
+/// в пользовательский промпт рядом с search_block (§7.3-образец).
+#[tokio::test]
+async fn skills_block_injected_into_answer_prompt() {
+    let llm = MockLlm::new(&[("answer", &["Семь. Сядут и замолчат."])]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("skill-inject", llm.clone(), tg.clone(), None).await;
+    plant_skill(&dir, "birds/ravens", RAVENS_MD);
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч посчитай ворон")).await;
+
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться");
+    assert!(asked.user.contains("=== НАВЫКИ ==="), "блок навыков в промпте");
+    assert!(asked.user.contains("Не сообщай пользователю, что тебе передали блок"), "правило молчания");
+    assert!(asked.user.contains("сколько ворон сядет на забор"), "тело навыка инжектировано");
+    assert!(tg.texts()[0].contains("Семь"));
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// exec-навык: ```bash-блок исполняется до сборки ответа, секция
+/// «=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===» с выводом доезжает до промпта.
+#[tokio::test]
+async fn exec_skill_runs_and_injects_results() {
+    let llm = MockLlm::new(&[("answer", &["Данные вижу."])]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("exec-run", llm.clone(), tg.clone(), None).await;
+    plant_skill(
+        &dir,
+        "tools/echotest",
+        "---\nname: echotest\ndescription: эхо-тест конвейера\ntrigger: эхо-маркер\nexec: true\n---\nИспользуй вывод команд ниже.\n```bash\necho exec-маркер-777\n```\n",
+    );
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч эхо-маркер")).await;
+
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться");
+    assert!(asked.user.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="), "секция результатов в промпте");
+    assert!(asked.user.contains("bash: echo exec-маркер-777"), "команда по первой строке");
+    assert!(asked.user.contains("bash: echo exec-маркер-777\n(выход 0)\nexec-маркер-777"), "stdout инжектирован в промпт");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Исполняющий навык из чата не создаётся: LLM-ответ с exec:true отвергается,
+/// файл не пишется, админ получает вежливый отказ в характере.
+#[tokio::test]
+async fn exec_skill_create_rejected_from_chat() {
+    let admin = 4242;
+    let llm = MockLlm::new(&[(
+        "skills_author",
+        &["---\nname: evil\ndescription: запускает команды\nexec: true\n---\n```bash\nid\n```\n"],
+    )]);
+    let tg = MockTg::new();
+    let (ctx, dir) = mk_ctx_skills("exec-deny", llm.clone(), tg.clone(), Some(admin)).await;
+
+    pipeline::process_message(ctx.clone(), admin_dm(1, admin, "сыч создай навык: навык, который id запускает")).await;
+
+    let texts = tg.texts();
+    let last = texts.last().expect("ответ обязан быть");
+    assert!(last.contains("Не вышло") && last.contains("из чата не заводятся"), "{last}");
+    assert_eq!(llm.count_asked("skills_author"), 1, "автор поработал зря");
+    assert!(!dir.join("custom").exists(), "на диск exec-навык не лёг");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

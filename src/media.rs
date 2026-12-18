@@ -605,6 +605,7 @@ mod tests {
             history_block: "",
             personal_info: "",
             search_block: "",
+            skills_block: "",
             parts: vec![part],
             budget: crate::llm::roles::AnswerBudget::Grounded,
         };
@@ -632,6 +633,7 @@ mod tests {
             history_block: "",
             personal_info: "",
             search_block: "",
+            skills_block: "",
             parts: vec![part],
             budget: crate::llm::roles::AnswerBudget::Video,
         };

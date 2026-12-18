@@ -10,6 +10,7 @@ pub mod persona;
 pub mod pipeline;
 pub mod reminders;
 pub mod search;
+pub mod skills;
 pub mod stats;
 pub mod store;
 pub mod tg;

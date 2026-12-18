@@ -112,6 +112,14 @@ pub struct Config {
     /// Файл персональных спец-инструкций (порт instructions.json): читается на
     /// каждый ответ — hot-reload «бесплатно», как fs.readFileSync у Сыча.
     pub instructions_path: PathBuf,
+    /// Каталог подсистемы «Навыки» (спека skills): относительный от cwd или
+    /// абсолютный. Нет каталога — пустой набор + warn, бот не падает.
+    pub skills_path: PathBuf,
+    /// Глобальный выключатель bash в навыках (exec-расширение): false —
+    /// bash-fence блоки не исполняются никогда (warn разово), навык отдаётся без блока.
+    pub skill_exec: bool,
+    /// Таймаут одного bash-блока навыка, секунды; по нему убивается процесс.
+    pub skill_exec_timeout: u64,
 }
 
 fn get_str(name: &str) -> anyhow::Result<String> {
@@ -140,6 +148,18 @@ where
     }
     raw.parse::<T>()
         .map_err(|e| anyhow::anyhow!("{name}: некорректное значение «{raw}» ({what}): {e}"))
+}
+
+/// Bool-knob: true/false (плюс 1/0, yes/no, on/off). Битое значение — ошибка
+/// старта (fail-fast §10), как у остальных парсиков.
+fn get_bool(name: &str, default: bool) -> anyhow::Result<bool> {
+    let raw = get_opt_str(name, "");
+    match raw.to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => bail!("переменная {name} ожидает true/false, получено «{other}»"),
+    }
 }
 
 impl Config {
@@ -209,6 +229,9 @@ impl Config {
             systemd_unit: get_opt_str("SYCH_SYSTEMD_UNIT", "sych-rs"),
             restart_cmd: get_opt_str("SYCH_RESTART_CMD", ""),
             instructions_path: PathBuf::from(get_opt_str("SYCH_INSTRUCTIONS_PATH", "data/instructions.json")),
+            skills_path: PathBuf::from(get_opt_str("SYCH_SKILLS_PATH", "skills/")),
+            skill_exec: get_bool("SYCH_SKILL_EXEC", true)?,
+            skill_exec_timeout: get_parsed("SYCH_SKILL_EXEC_TIMEOUT", 10u64, ">0")?.max(1),
         })
     }
 
@@ -245,6 +268,11 @@ impl Config {
             systemd_unit: "sych-rs-test".into(),
             restart_cmd: String::new(),
             instructions_path: std::env::temp_dir().join("sych-test-instructions.json"),
+            // Заведомо несуществующий каталог: тесты skills используют свои fixture.
+            skills_path: std::env::temp_dir().join("sych-test-skills-absent"),
+            // Тесты по умолчанию не запускают процессы; exec-тесты включают явно.
+            skill_exec: false,
+            skill_exec_timeout: 10,
         }
     }
 }
