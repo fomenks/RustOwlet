@@ -141,6 +141,26 @@ sudo systemctl stop sych-rs      # SIGTERM: писатель БД досушив
 
 - имя юнита (`sych-rs.service`) должно совпадать с `SYCH_SYSTEMD_UNIT`
   (по умолчанию `sych-rs`) — иначе `/restart` будет дёргать не тот сервис;
+- **права на рестарт**: бот работает не от root, и `systemctl restart` для
+  *системного* юнита по умолчанию упирается в polkit («Interactive authentication
+  required» — проверено живьём). Чтобы `/restart` из чата работал, вариант 1 —
+  завести юнит в пользовательском режиме:
+
+  ```bash
+  loginctl enable-linger $USER
+  mkdir -p ~/.config/systemd/user
+  sed 's#^User=.*##; s#/opt/sych-rs#$HOME/sych-rs#g' \
+    contrib/sych-rs.service > ~/.config/systemd/user/sych-rs.service
+  systemctl --user daemon-reload
+  systemctl --user enable --now sych-rs
+  ```
+
+  и указать боту команду: `SYCH_RESTART_CMD=systemctl --user restart sych-rs.service`.
+  Вариант 2 — оставить системный юнит и выдать polkit-правило на
+  `systemctl restart sych-rs.service` (это уже правка системы, делается вручную);
+- `/restart` определяет «мы под systemd» по `INVOCATION_ID`/`NOTIFY_SOCKET`, а не
+  по наличию `/run/systemd/system` (сокет есть на любом systemd-хосте, включая
+  запуск бота через `nohup`);
 - `.env` должен принадлежать тому же пользователю, что указан в `User=`, и не
   быть мировым: `chmod 600 ~/sych-rs/.env`;
 - боту не нужны права root: база и WAL-файлы лежат в `WorkingDirectory`,
@@ -152,7 +172,7 @@ sudo systemctl stop sych-rs      # SIGTERM: писатель БД досушив
 |---|---|---|
 | `/start`, `/help` | все | справка (порт `logic.js:323-350`) |
 | `/version` | все | версия пакета |
-| `/restart` | только `ADMIN_USER_ID` | `systemctl restart $SYCH_SYSTEMD_UNIT`; вне systemd — вежливый отказ с причиной |
+| `/restart` | только `ADMIN_USER_ID` | перезапуск юнита (`SYCH_RESTART_CMD`, по умолчанию `systemctl restart <unit>`); вне systemd — вежливый отказ с причиной |
 | «сыч напомни …» | все | поставить напоминание (см. ниже) |
 | «сыч кинь монетку», «сыч число 5-90», «сыч кто из нас» | все | фичи-развлекухи с флейвором |
 
@@ -164,6 +184,7 @@ sudo systemctl stop sych-rs      # SIGTERM: писатель БД досушив
 | `SYCH_P_REACT` | `0.07` | вероятность эмодзи-реакции на сообщение, где Сыч не ответил (джокер `logic.js:480`) |
 | `SYCH_INSTRUCTIONS_PATH` | `data/instructions.json` | файл персональных спец-инструкций: `{"username": "текст"}`. Читается заново на каждый ответ — правка файла применяется без рестарта |
 | `SYCH_SYSTEMD_UNIT` | `sych-rs` | имя юнита для `/restart` |
+| `SYCH_RESTART_CMD` | пусто | команда рестарта целиком; пусто = `systemctl restart <unit>.service`; для пользовательского юнита — `systemctl --user restart sych-rs.service` |
 | `SYCH_LLM_JSON_MODE` | `auto` | `response_format: json_object`: `auto` — использовать и отключиться при вердикте шлюза «не поддерживает», `off` — сразу без него, `force` — не отключать (§3.27) |
 | `SYCH_SEARCH_DOMAINS_ALLOW` | пусто | allowlist доменов для картинок по URL (через запятую, поддомены включаются). Пусто = домены не ограничены, но приватные адреса запрещены всегда |
 

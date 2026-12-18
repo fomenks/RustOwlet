@@ -237,6 +237,7 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         search_wiki_base: "https://ru.wikipedia.org".into(),
         reflex_every: 1,
         systemd_unit: "sych-rs-it".into(),
+        restart_cmd: String::new(),
         // Файла заведомо нет — инструкции в интеграционных сценариях не участвуют.
         instructions_path: std::env::temp_dir().join(format!(
             "sych-it-instructions-{}.json",
@@ -803,3 +804,53 @@ async fn reminder_tick_delivers_and_marks_sent() {
     assert_eq!(ctx.store.due_reminders(i64::MAX, 10).await.unwrap().len(), 0, "повтора не будет");
     ctx.store.shutdown().await;
 }
+
+/// Паритет с оригиналом (logic.js:121-122, config.js:30): в личке без слова
+/// «сыч» бот молчит — это фича, а не баг.
+#[tokio::test]
+async fn dm_without_trigger_stays_silent() {
+    let llm = MockLlm::new(&[("answer", &["не должен состояться"])]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-dm-silent", 0.0, llm.clone(), tg.clone()).await;
+    pipeline::process_message(
+        ctx.clone(),
+        msg(json!({
+            "message_id": 1,
+            "date": Utc::now().timestamp(),
+            "chat": {"id": 7, "type": "private", "first_name": "Иван"},
+            "from": user(7),
+            "text": "привет, как дела?",
+        })),
+    )
+    .await;
+    assert!(tg.sent.lock().unwrap().is_empty(), "без обращения — тишина");
+    assert_eq!(llm.count_asked("answer"), 0, "до LLM дело не доходит");
+    ctx.store.shutdown().await;
+}
+
+/// Slash-команды работают в личке безусловно (до гейта обращения) — «сыч» не нужен.
+#[tokio::test]
+async fn dm_commands_answer_without_trigger() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m3-dm-cmd", 0.0, llm.clone(), tg.clone()).await;
+    for (id, cmd) in [(1, "/start"), (2, "/help"), (3, "/version")] {
+        pipeline::process_message(
+            ctx.clone(),
+            msg(json!({
+                "message_id": id,
+                "date": Utc::now().timestamp(),
+                "chat": {"id": 7, "type": "private", "first_name": "Иван"},
+                "from": user(7),
+                "text": cmd,
+            })),
+        )
+        .await;
+    }
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 3, "все три команды ответили: {texts:?}");
+    assert!(texts[0].contains("Сыч") || texts[0].contains("сыч"), "справка: {}", texts[0]);
+    assert!(texts[2].contains("Версия"), "версия: {}", texts[2]);
+    ctx.store.shutdown().await;
+}
+

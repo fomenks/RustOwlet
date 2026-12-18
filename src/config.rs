@@ -106,6 +106,9 @@ pub struct Config {
     pub reflex_every: u64,
     /// Имя systemd-юнита для /restart (M3); вне systemd команда честно отказывает.
     pub systemd_unit: String,
+    /// Команда рестарта целиком; пусто = `systemctl restart <unit>.service`.
+    /// Нужна, когда юнит пользовательский: `systemctl --user restart sych-rs`.
+    pub restart_cmd: String,
     /// Файл персональных спец-инструкций (порт instructions.json): читается на
     /// каждый ответ — hot-reload «бесплатно», как fs.readFileSync у Сыча.
     pub instructions_path: PathBuf,
@@ -204,6 +207,7 @@ impl Config {
                 .to_string(),
             reflex_every: get_parsed("SYCH_REFLEX_EVERY", 1u64, ">=1")?.max(1),
             systemd_unit: get_opt_str("SYCH_SYSTEMD_UNIT", "sych-rs"),
+            restart_cmd: get_opt_str("SYCH_RESTART_CMD", ""),
             instructions_path: PathBuf::from(get_opt_str("SYCH_INSTRUCTIONS_PATH", "data/instructions.json")),
         })
     }
@@ -239,6 +243,7 @@ impl Config {
             search_wiki_base: "https://ru.wikipedia.org".into(),
             reflex_every: 1,
             systemd_unit: "sych-rs-test".into(),
+            restart_cmd: String::new(),
             instructions_path: std::env::temp_dir().join("sych-test-instructions.json"),
         }
     }

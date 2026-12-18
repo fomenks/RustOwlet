@@ -766,7 +766,12 @@ async fn handle_command(
                 tracing::info!("/restart от не-админа — игнор");
                 return Some(()); // съели, чтобы не упало в общий ответ
             }
-            match systemd_restart(&ctx.cfg.systemd_unit).await {
+            let cmd = if ctx.cfg.restart_cmd.trim().is_empty() {
+                format!("systemctl restart {}.service", ctx.cfg.systemd_unit)
+            } else {
+                ctx.cfg.restart_cmd.clone()
+            };
+            match systemd_restart(&cmd).await {
                 Ok(()) => reply("🔄 Перезагружаюсь...".to_string()).await,
                 Err(reason) => {
                     reply(format!("🤝 {reason}")).await;
@@ -797,22 +802,30 @@ async fn handle_command(
     }
 }
 
-/// `/restart` (M3). Под systemd — `systemctl restart <unit>`; процесс убьёт и
+/// `/restart` (M3). Под systemd — команда перезапуска юнита; процесс убьёт и
 /// поднимет заново сам (Restart=always), поэтому ответ юзеру уходит «на выход».
-/// Вне systemd (нет переменных и сокета) — честный отказ строкой, юзер видит
-/// причину, а не молчание. Возвращает Err(причина) для отказной ветки.
-pub async fn systemd_restart(unit: &str) -> Result<(), String> {
-    if !in_systemd() {
+/// Вне systemd — честный отказ строкой, юзер видит причину, а не молчание.
+///
+/// Команда берётся из `SYCH_RESTART_CMD` целиком (словами через пробел) — иначе
+/// у немодерируемого пользователя `systemctl restart <системный юнит>` натыкается
+/// на polkit («Interactive authentication required»); для юнита в пользовательском
+/// режиме нужно `systemctl --user restart …`. По умолчанию —
+/// `systemctl restart <unit>.service`. Возвращает Err(причина) для отказной ветки.
+pub async fn systemd_restart(cmd: &str) -> Result<(), String> {
+    run_restart(cmd, in_systemd()).await
+}
+
+async fn run_restart(cmd: &str, under_systemd: bool) -> Result<(), String> {
+    if !under_systemd {
         return Err("Я сейчас живу не под systemd, перезапустить себя не могу — \
                     попроси админа поднять меня вручную (systemctl restart или nohup)."
             .to_string());
     }
-    let unit = format!("{unit}.service");
+    let mut words = cmd.split_whitespace();
+    let prog = words.next().ok_or("пустая команда рестарта")?.to_string();
+    let args: Vec<String> = words.map(str::to_string).collect();
     let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("systemctl")
-            .arg("restart")
-            .arg(&unit)
-            .output()
+        std::process::Command::new(&prog).args(&args).output()
     })
     .await
     .map_err(|e| format!("не запустить systemctl: {e}"))?
@@ -825,12 +838,24 @@ pub async fn systemd_restart(unit: &str) -> Result<(), String> {
     }
 }
 
-/// Признак, что процесс крутится как systemd-юнит: systemd задаёт сервису
-/// `NOTIFY_SOCKET`/`INVOCATION_ID` и оставляет сокет `/run/systemd/system`.
+/// Признак, что ИМЭНО ЭТОТ процесс — systemd-юнит: systemd выдаёт каждому
+/// юниту `INVOCATION_ID` (и `NOTIFY_SOCKET` у Type=notify). Проверяять наличие
+/// `/run/systemd/system` — ловушка: сокет есть на любом современном хосте,
+/// в том числе когда бота подняли через nohup (проверено живьём 18.12.2026).
 fn in_systemd() -> bool {
-    std::env::var_os("NOTIFY_SOCKET").is_some()
-        || std::env::var_os("INVOCATION_ID").is_some()
-        || std::path::Path::new("/run/systemd/system").exists()
+    systemd_env_set(
+        std::env::var_os("INVOCATION_ID").as_deref(),
+        std::env::var_os("NOTIFY_SOCKET").as_deref(),
+    )
+}
+
+/// Детект отдельно от окружения — чтобы крыть тестами (в CI-сессии переменные
+/// systemd могут быть унаследованы от вызывающего процесса).
+fn systemd_env_set(
+    invocation: Option<&std::ffi::OsStr>,
+    notify: Option<&std::ffi::OsStr>,
+) -> bool {
+    invocation.is_some() || notify.is_some()
 }
 
 /// Справка — дословный порт `logic.js:323-350`.
@@ -899,5 +924,35 @@ fn detect_media_kind(msg: &Message) -> Option<&'static str> {
         Some("document")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pod_systemd_schitaem_sebya_tolko_po_peremennym() {
+        // Пустое окружение — не сервис, даже если /run/systemd/system существует.
+        assert!(!systemd_env_set(None, None));
+        assert!(systemd_env_set(Some("inv".as_ref()), None));
+        assert!(systemd_env_set(None, Some("/run/systemd/notify".as_ref())));
+    }
+
+    #[tokio::test]
+    async fn vne_systemd_vezhliviy_otkaz_bez_ubitiya_processa() {
+        let err = run_restart("systemctl restart sych-rs-test.service", false)
+            .await
+            .expect_err("вне systemd рестарт обязан отказывать");
+        assert!(err.contains("не под systemd"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn otkaz_komandy_prevrashchaetsya_v_prichinu() {
+        // Команда есть, но она падает → человек получает причину, паники нет.
+        let err = run_restart("false", true).await.expect_err("false обязан упасть");
+        assert!(err.contains("отказал") || err.contains("не стартовал"), "{err}");
+        // Пустая команда — тоже отказ, а не паника.
+        assert!(run_restart("   ", true).await.is_err());
     }
 }
