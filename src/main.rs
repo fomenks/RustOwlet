@@ -162,11 +162,17 @@ async fn run_bot() -> anyhow::Result<()> {
     // 4. LiteLLM: GET /models + присутствие модели (нет — warn, не abort, по §10).
     check_models(&http, &cfg).await.context("проверка /models не прошла")?;
 
+    // 4.5 Тексты: единый файл config/texts.toml (перенос — §3.30). На старте
+    // обязан читаться (fail-fast, как прочие конфиг-ошибки); далее hot-reload.
+    let texts_cache = Arc::new(
+        sych_rs::texts::TextCache::load(&cfg.texts_path).context("файл текстов не загружается")?,
+    );
+
     // 5. Warmup: один короткий LLM-вызов ловит битый ключ/модель до первого юзера.
     let llm = Arc::new(LlmClient::new(http.clone(), &cfg, store.clone()));
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        roles::warmup(&(llm.clone() as _)),
+        roles::warmup(&(llm.clone() as _), &texts_cache.get().prompt.warmup_ping),
     )
     .await
     .map_err(|_| anyhow::anyhow!("warmup LLM завис (60 с) — проверь OPENAI_BASE_URL"))?
@@ -188,6 +194,7 @@ async fn run_bot() -> anyhow::Result<()> {
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: std::sync::Arc::new(std::sync::Mutex::new(rand_rng_seed())),
         skills: skills_cache,
+        texts: texts_cache,
     });
 
     // Фоновый «Архивариус» (M2, §8.1): тикер 60 с, батчи по 20 сообщений.

@@ -39,11 +39,19 @@ pub async fn handle(
     text: &str,
     reply_text: Option<&str>,
 ) -> anyhow::Result<bool> {
+    let t = ctx.texts.get();
     let now = Utc::now();
     let now_str = now_human(&ctx.cfg.tz, now);
-    let Some(parsed) =
-        roles::parse_reminder(&ctx.llm, &now_str, ctx.cfg.tz.name(), text, reply_text.unwrap_or(""), chat_id)
-            .await
+    let Some(parsed) = roles::parse_reminder(
+        &ctx.llm,
+        &t,
+        &now_str,
+        ctx.cfg.tz.name(),
+        text,
+        reply_text.unwrap_or(""),
+        chat_id,
+    )
+    .await
     else {
         tracing::info!("AI не смог распарсить время напоминания — ухожу в общий ответ");
         return Ok(false);
@@ -56,7 +64,11 @@ pub async fn handle(
         tracing::warn!("напоминание вне окна (fire_at={fire_at}, now={}) — отбрасываю", now.timestamp());
         return Ok(false);
     }
-    let essence = if parsed.reminder_text.trim().is_empty() { "напоминание" } else { parsed.reminder_text.trim() };
+    let essence = if parsed.reminder_text.trim().is_empty() {
+        t.chat.reminder_essence.as_str()
+    } else {
+        parsed.reminder_text.trim()
+    };
     // Имя для «⏰ {username}, напоминаю!» — как logic.js:408: у Сыч хранил `@username`,
     // а при его отсутствии first_name. first_name конвейер отдельно не тащит, поэтому
     // без юзернейма зовём по id — смысл тот же: к кому обращаемся.
@@ -170,11 +182,12 @@ pub async fn tick(ctx: &Arc<Ctx>) {
     if due.is_empty() {
         return;
     }
+    let t = ctx.texts.get();
     tracing::info!(count = due.len(), "[REMINDER] сработало напоминаний");
     for r in due {
         // Порт формата logic.js:40: «⏰ {username}, напоминаю!\n\n{text}».
         let who = r.username.clone().unwrap_or_else(|| format!("user{}", r.user_id));
-        let text = format!("⏰ {who}, напоминаю!\n\n{}", r.text);
+        let text = crate::texts::render(&t.chat.reminder_deliver, &[("who", &who), ("text", &r.text)]);
         let msg = OutMsg {
             chat_id: r.chat_id,
             thread: topic_thread(&r.topic_key),
@@ -357,6 +370,7 @@ mod tests {
             answers: AtomicU64::new(0),
             rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(42))),
             skills: crate::skills::SkillCache::new(),
+            texts: Arc::new(crate::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
         })
     }
 
@@ -578,6 +592,7 @@ mod tests {
         let now_str = now_human(&cfg.tz, Utc::now());
         let parsed = crate::llm::roles::parse_reminder(
             &llm,
+            &crate::texts::load(std::path::Path::new("config/texts.toml")).expect("texts"),
             &now_str,
             cfg.tz.name(),
             "сыч напомни завтра в 11:00 созвон",
@@ -629,6 +644,7 @@ mod tests {
             answers: AtomicU64::new(0),
             rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(1))),
             skills: crate::skills::SkillCache::new(),
+            texts: Arc::new(crate::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
         });
         let ok = handle(
             &ctx,

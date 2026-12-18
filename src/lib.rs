@@ -13,5 +13,6 @@ pub mod search;
 pub mod skills;
 pub mod stats;
 pub mod store;
+pub mod texts;
 pub mod tg;
 pub mod triggers;

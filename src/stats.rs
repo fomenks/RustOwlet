@@ -5,37 +5,43 @@
 use crate::store::DayStats;
 
 /// Рендер для чата. Пустой день — честная заглушка, а не пустое сообщение.
-pub fn render(stats: &DayStats) -> String {
+/// Шаблон строки/итогов — `config/texts.toml` (секция `[chat]`, §3.30).
+pub fn render(stats: &DayStats, c: &crate::texts::Chat) -> String {
+    use crate::texts::render;
     if stats.calls == 0 {
-        return "_За сегодня ещё ни одного вызова — я отдыхал._".to_string();
+        return c.stats_empty.clone();
     }
-    let mut out = String::from("📊 **Вызовы LLM за сегодня:**\n");
+    let mut out = c.stats_header.clone();
     for r in &stats.by_role {
         let fails = if r.fail > 0 {
-            format!(" 🔴{}", r.fail)
+            render(&c.stats_fail, &[("n", &r.fail.to_string())])
         } else {
             String::new()
         };
         let tokens = if r.tokens > 0 {
-            format!(" • {}т", r.tokens)
+            render(&c.stats_tokens, &[("n", &r.tokens.to_string())])
         } else {
             String::new()
         };
-        out.push_str(&format!(
-            "• `{}` — 🟢{}{}{}⏱{}мс\n",
-            r.role,
-            r.ok,
-            fails,
-            tokens,
-            r.avg_latency_ms.unwrap_or(0),
+        out.push_str(&render(
+            &c.stats_row,
+            &[
+                ("role", &r.role),
+                ("ok", &r.ok.to_string()),
+                ("fails", &fails),
+                ("tokens", &tokens),
+                ("ms", &r.avg_latency_ms.unwrap_or(0).to_string()),
+            ],
         ));
     }
-    out.push_str(&format!(
-        "\n**Итого:** {} вызовов, {} сбоев, {} токенов, в среднем {}мс",
-        stats.calls,
-        stats.failed,
-        stats.tokens,
-        stats.avg_latency_ms.unwrap_or(0),
+    out.push_str(&render(
+        &c.stats_total,
+        &[
+            ("calls", &stats.calls.to_string()),
+            ("failed", &stats.failed.to_string()),
+            ("tokens", &stats.tokens.to_string()),
+            ("ms", &stats.avg_latency_ms.unwrap_or(0).to_string()),
+        ],
     ));
     out
 }
@@ -44,6 +50,11 @@ pub fn render(stats: &DayStats) -> String {
 mod tests {
     use super::*;
     use crate::store::{DayStats, RoleStats};
+
+    /// Шаблонная секция `[chat]` из боевого texts.toml.
+    fn chat() -> crate::texts::Chat {
+        crate::texts::load(std::path::Path::new("config/texts.toml")).expect("texts").chat
+    }
 
     #[test]
     fn renders_roles_and_totals() {
@@ -58,7 +69,7 @@ mod tests {
             tokens: 4138,
             avg_latency_ms: Some(450),
         };
-        let t = render(&s);
+        let t = render(&s, &chat());
         assert!(t.contains("answer"));
         assert!(t.contains("🟢3 🔴1"));
         assert!(t.contains("4123т"));
@@ -77,6 +88,6 @@ mod tests {
             tokens: 0,
             avg_latency_ms: None,
         };
-        assert!(render(&s).contains("отдыхал"));
+        assert!(render(&s, &chat()).contains("отдыхал"));
     }
 }

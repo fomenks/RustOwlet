@@ -120,6 +120,10 @@ pub struct Config {
     pub skill_exec: bool,
     /// Таймаут одного bash-блока навыка, секунды; по нему убивается процесс.
     pub skill_exec_timeout: u64,
+    /// Файл статических текстов/промптов (тексты вынесены из кода — заказ
+    /// пользователя, §3.30). Относительный от cwd или абсолютный. На старте
+    /// отсутствует/битый — fail-fast; в рантайме hot-reload по mtime+размеру.
+    pub texts_path: PathBuf,
 }
 
 fn get_str(name: &str) -> anyhow::Result<String> {
@@ -232,6 +236,7 @@ impl Config {
             skills_path: PathBuf::from(get_opt_str("SYCH_SKILLS_PATH", "skills/")),
             skill_exec: get_bool("SYCH_SKILL_EXEC", true)?,
             skill_exec_timeout: get_parsed("SYCH_SKILL_EXEC_TIMEOUT", 10u64, ">0")?.max(1),
+            texts_path: PathBuf::from(get_opt_str("SYCH_TEXTS_PATH", "config/texts.toml")),
         })
     }
 
@@ -273,6 +278,9 @@ impl Config {
             // Тесты по умолчанию не запускают процессы; exec-тесты включают явно.
             skill_exec: false,
             skill_exec_timeout: 10,
+            // Тексты — боевой файл репо (cargo test идёт из корня крейта);
+            // сценарии hot-edit подставляют свой временный путь явно.
+            texts_path: PathBuf::from("config/texts.toml"),
         }
     }
 }

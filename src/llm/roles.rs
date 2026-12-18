@@ -9,6 +9,7 @@ use super::extract::extract_json;
 use super::prompts::{self, MainChatParams};
 use super::{ChatOutcome, ChatRequest, Llm, LlmError, Role};
 use crate::config::{Config, Effort};
+use crate::texts::Texts;
 
 /// Ставки max_tokens по ролям (§6.3, таблица): answer 900, гейты 700, JSON 800.
 const MAX_TOKENS_ANSWER: u32 = 900;
@@ -83,12 +84,18 @@ fn clean_reply(text: &str) -> String {
 /// Основной диалоговый ответ. Политика finish_reason (§6.3): пустой content при
 /// `length` — один повтор с `max_tokens × 2` (потолок 3000); снова пусто — ошибка,
 /// вызывающий подставит in-character отмазку.
-pub async fn answer(llm: &Arc<dyn Llm>, cfg: &Config, ctx: &AnswerCtx<'_>) -> Result<String, LlmError> {
+pub async fn answer(
+    llm: &Arc<dyn Llm>,
+    cfg: &Config,
+    t: &Texts,
+    ctx: &AnswerCtx<'_>,
+) -> Result<String, LlmError> {
+    let pr = &t.prompt;
     let reply_context = ctx
         .reply_text
-        .map(|t| format!("!!! ПОЛЬЗОВАТЕЛЬ ОТВЕТИЛ НА СООБЩЕНИЕ:\n\"{t}\""))
+        .map(|x| crate::texts::render(&pr.reply_context, &[("text", x)]))
         .unwrap_or_default();
-    let user_prompt = prompts::main_chat(&MainChatParams {
+    let user_prompt = prompts::main_chat(pr, &MainChatParams {
         time: &prompts::now_human(&cfg.tz, chrono::Utc::now()),
         spontaneous: ctx.spontaneous,
         sender_name: ctx.sender_name,
@@ -112,7 +119,7 @@ pub async fn answer(llm: &Arc<dyn Llm>, cfg: &Config, ctx: &AnswerCtx<'_>) -> Re
 
     let base = ChatRequest {
         role: Role::Answer,
-        system: Some(prompts::SYSTEM.to_string()),
+        system: Some(pr.system.clone()),
         user: user_prompt,
         parts: wire_parts,
         max_tokens: ctx.budget.max_tokens(),
@@ -175,6 +182,7 @@ pub async fn json<T: DeserializeOwned>(
     prompt: String,
     chat_id: Option<i64>,
     effort: Effort,
+    json_suffix: &str,
 ) -> Option<T> {
     let base = ChatRequest {
         role,
@@ -193,7 +201,7 @@ pub async fn json<T: DeserializeOwned>(
             base.clone()
         } else {
             ChatRequest {
-                user: format!("{}\n\nТОЛЬКО JSON, без пояснений.", base.user),
+                user: format!("{}{}", base.user, json_suffix),
                 temperature: Some(0.2),
                 ..base.clone()
             }
@@ -216,12 +224,8 @@ pub async fn json<T: DeserializeOwned>(
 }
 
 /// Результат warmup-проверки (стартовый self-check LLM, §10).
-pub async fn warmup(llm: &Arc<dyn Llm>) -> Result<(), LlmError> {
-    let req = ChatRequest::new(
-        Role::Warmup,
-        "ping — ответь одним словом".to_string(),
-        None,
-    );
+pub async fn warmup(llm: &Arc<dyn Llm>, ping: &str) -> Result<(), LlmError> {
+    let req = ChatRequest::new(Role::Warmup, ping.to_string(), None);
     let outcome: ChatOutcome = llm.clone().ask(req).await?;
     if outcome.text.trim().is_empty() {
         return Err(LlmError::Empty);
@@ -233,11 +237,11 @@ pub async fn warmup(llm: &Arc<dyn Llm>) -> Result<(), LlmError> {
 
 /// Гейт «нужен ли поиск» (§7.1): YES/NO, effort none. Провал = нет поиска
 /// (консервативно, как у Сыча при упавшем гейте).
-pub async fn search_gate(llm: &Arc<dyn Llm>, user_message: &str, chat_id: Option<i64>) -> bool {
+pub async fn search_gate(llm: &Arc<dyn Llm>, pr: &crate::texts::Prompt, user_message: &str, chat_id: Option<i64>) -> bool {
     yes_no(
         llm,
         Role::SearchGate,
-        prompts::search_gate(user_message),
+        prompts::search_gate(pr, user_message),
         chat_id,
     )
     .await
@@ -264,6 +268,7 @@ pub type ArchiveOut = std::collections::HashMap<String, ArchiveUser>;
 /// отдельной ставки у json-роли нет, но archive ходит с effort knob'а.
 pub async fn archive(
     llm: &Arc<dyn Llm>,
+    t: &Texts,
     known_info: &str,
     chat_log: &str,
     chat_id: i64,
@@ -271,8 +276,9 @@ pub async fn archive(
 ) -> Option<ArchiveOut> {
     // У archive повышенный бюджет: выдача на 2+ пользователей легко переваливает
     // за 800 токенов, а обрезанный JSON = потеря батча (курсор не двинется).
-    let prompt = prompts::archive(known_info, chat_log);
-    json_with_budget(llm, Role::Archive, prompt, Some(chat_id), effort, 1200).await
+    let prompt = prompts::archive(&t.prompt, known_info, chat_log);
+    json_with_budget(llm, Role::Archive, prompt, Some(chat_id), effort, 1200, &t.prompt.json_suffix)
+        .await
 }
 
 /// Рефлекс репутации после ответа (A.3, §8.2).
@@ -288,6 +294,7 @@ pub struct ReflexOut {
 
 pub async fn reflex(
     llm: &Arc<dyn Llm>,
+    t: &Texts,
     relationship: i64,
     facts: &str,
     last_messages: &str,
@@ -296,9 +303,10 @@ pub async fn reflex(
     json(
         llm,
         Role::Reflex,
-        prompts::reflex(relationship, facts, last_messages),
+        prompts::reflex(&t.prompt, relationship, facts, last_messages),
         Some(chat_id),
         Effort::None,
+        &t.prompt.json_suffix,
     )
     .await
 }
@@ -306,6 +314,7 @@ pub async fn reflex(
 /// Характеристика по досье («сыч кто я?», «расскажи про X») — A.8, role=describe.
 pub async fn describe(
     llm: &Arc<dyn Llm>,
+    t: &Texts,
     name: &str,
     data_json: &str,
     relationship: i64,
@@ -313,8 +322,8 @@ pub async fn describe(
 ) -> Result<String, LlmError> {
     let req = ChatRequest {
         role: Role::Describe,
-        system: Some(prompts::SYSTEM.to_string()),
-        user: prompts::profile_description(name, data_json, relationship),
+        system: Some(t.prompt.system.clone()),
+        user: prompts::profile_description(&t.prompt, name, data_json, relationship),
         parts: Vec::new(),
         max_tokens: MAX_TOKENS_JSON,
         effort: Effort::None,
@@ -336,10 +345,15 @@ pub async fn describe(
 /// ставка таблицы §6.3: role=skills_author, effort medium, json_mode НЕ
 /// используется — шлюз не варит response_format, текст валидирует skills.rs.
 /// Учёт в llm_calls — общий для всех ролей (LlmClient пишет каждую попытку).
-pub async fn author_skill(llm: &Arc<dyn Llm>, prompt: String, chat_id: i64) -> Result<String, LlmError> {
+pub async fn author_skill(
+    llm: &Arc<dyn Llm>,
+    t: &Texts,
+    prompt: String,
+    chat_id: i64,
+) -> Result<String, LlmError> {
     let req = ChatRequest {
         role: Role::SkillsAuthor,
-        system: Some(prompts::SYSTEM.to_string()),
+        system: Some(t.prompt.system.clone()),
         user: prompt,
         parts: Vec::new(),
         max_tokens: MAX_TOKENS_SKILL_AUTHOR,
@@ -407,11 +421,11 @@ pub fn pick_allowed_emoji(text: &str) -> Option<String> {
 
 /// Реакция на сообщение (A.6, 7%-шанс). Ставка гейтов (таблица §6.3):
 /// effort none, 700. Провал вызова = None — как `catch → null` у Сыча.
-pub async fn reaction(llm: &Arc<dyn Llm>, context: &str, chat_id: i64) -> Option<String> {
+pub async fn reaction(llm: &Arc<dyn Llm>, pr: &crate::texts::Prompt, context: &str, chat_id: i64) -> Option<String> {
     let req = ChatRequest {
         role: Role::Reaction,
         system: None,
-        user: prompts::reaction(context, &ALLOWED_EMOJI.join(" ")),
+        user: prompts::reaction(pr, context, &ALLOWED_EMOJI.join(" ")),
         parts: Vec::new(),
         max_tokens: MAX_TOKENS_GATE,
         effort: Effort::None,
@@ -425,11 +439,11 @@ pub async fn reaction(llm: &Arc<dyn Llm>, context: &str, chat_id: i64) -> Option
 
 /// Flavor-фраза для монетки/числа/«кто из нас» (A.9). Провал — голое значение
 /// результата (порт фолбэка `catch → result` ai.js:390).
-pub async fn flavor(llm: &Arc<dyn Llm>, task: &str, result: &str, chat_id: i64) -> String {
+pub async fn flavor(llm: &Arc<dyn Llm>, t: &Texts, task: &str, result: &str, chat_id: i64) -> String {
     let req = ChatRequest {
         role: Role::Flavor,
-        system: Some(prompts::SYSTEM.to_string()),
-        user: prompts::flavor(task, result),
+        system: Some(t.prompt.system.clone()),
+        user: prompts::flavor(&t.prompt, task, result),
         parts: Vec::new(),
         max_tokens: MAX_TOKENS_ANSWER,
         effort: Effort::None,
@@ -476,15 +490,23 @@ pub struct ReminderParse {
 
 pub async fn parse_reminder(
     llm: &Arc<dyn Llm>,
+    t: &Texts,
     now: &str,
     tz: &str,
     user_text: &str,
     context_text: &str,
     chat_id: i64,
 ) -> Option<ReminderParse> {
-    let prompt = prompts::parse_reminder(now, tz, user_text, context_text);
-    let mut p: ReminderParse =
-        json(llm, Role::ParseReminder, prompt, Some(chat_id), Effort::None).await?;
+    let prompt = prompts::parse_reminder(&t.prompt, now, tz, user_text, context_text);
+    let mut p: ReminderParse = json(
+        llm,
+        Role::ParseReminder,
+        prompt,
+        Some(chat_id),
+        Effort::None,
+        &t.prompt.json_suffix,
+    )
+    .await?;
     let empty = |v: &serde_json::Value| match v {
         serde_json::Value::Null => true,
         serde_json::Value::String(s) => s.trim().is_empty() || s.eq_ignore_ascii_case("null"),
@@ -497,7 +519,8 @@ pub async fn parse_reminder(
         p.reminder_text.clear();
     }
     if p.confirmation.trim().is_empty() {
-        p.confirmation = format!("⏰ Окей, напомню про {}", p.reminder_text);
+        p.confirmation =
+            crate::texts::render(&t.chat.reminder_confirm, &[("essence", &p.reminder_text)]);
     }
     Some(p)
 }
@@ -510,6 +533,7 @@ async fn json_with_budget<T: DeserializeOwned>(
     chat_id: Option<i64>,
     effort: Effort,
     max_tokens: u32,
+    json_suffix: &str,
 ) -> Option<T> {
     let base = ChatRequest {
         role,
@@ -527,7 +551,7 @@ async fn json_with_budget<T: DeserializeOwned>(
             base.clone()
         } else {
             ChatRequest {
-                user: format!("{}\n\nТОЛЬКО JSON, без пояснений.", base.user),
+                user: format!("{}{}", base.user, json_suffix),
                 ..base.clone()
             }
         };
@@ -607,6 +631,10 @@ mod tests {
         }
     }
 
+    fn texts() -> Texts {
+        crate::texts::load(std::path::Path::new("config/texts.toml")).expect("config/texts.toml")
+    }
+
     fn test_config() -> Config {
         // Конфиг тестов собираем вручную: env трогать в тестах нельзя (Edition 2024).
         Config {
@@ -639,7 +667,7 @@ mod tests {
     async fn answer_uses_system_prompt_and_cleans_fences() {
         let mock = ScriptedLlm::new(&[("answer", &[("```json\n{\"мусор\":true}\n```\nготово", None)])]);
         let llm: Arc<dyn Llm> = mock.clone();
-        let out = answer(&llm, &test_config(), &ctx("сыч привет", "")).await.unwrap();
+        let out = answer(&llm, &test_config(), &texts(), &ctx("сыч привет", "")).await.unwrap();
         // Чистка как у Сыча: просто вырезает ```json и ``` (двойной перевод строки — его же артефакт).
         assert_eq!(out, "{\"мусор\":true}\n\nготово");
         let asked = mock.asked_requests();
@@ -661,7 +689,7 @@ mod tests {
             ],
         )]);
         let llm: Arc<dyn Llm> = mock.clone();
-        let out = answer(&llm, &test_config(), &ctx("тест", "")).await.unwrap();
+        let out = answer(&llm, &test_config(), &texts(), &ctx("тест", "")).await.unwrap();
         assert_eq!(out, "наконец-то текст");
         let asked = mock.asked_requests();
         assert_eq!(asked.len(), 2);
@@ -677,7 +705,7 @@ mod tests {
         )]);
         let llm: Arc<dyn Llm> = mock.clone();
         assert!(matches!(
-            answer(&llm, &test_config(), &ctx("тест", "")).await,
+            answer(&llm, &test_config(), &texts(), &ctx("тест", "")).await,
             Err(LlmError::Empty)
         ));
         assert_eq!(mock.asked_requests().len(), 2);
@@ -705,7 +733,7 @@ mod tests {
             &[("не то", None), ("{\"relationship\":41}", None)],
         )]);
         let llm: Arc<dyn Llm> = mock.clone();
-        let got: Option<P> = json(&llm, Role::Reflex, "промпт".into(), Some(1), Effort::None).await;
+        let got: Option<P> = json(&llm, Role::Reflex, "промпт".into(), Some(1), Effort::None, &texts().prompt.json_suffix).await;
         assert_eq!(got, Some(P { relationship: 41 }));
         let asked = mock.asked_requests();
         assert_eq!(asked.len(), 2);
@@ -722,7 +750,7 @@ mod tests {
         }
         let mock = ScriptedLlm::new(&[("reflex", &[("не json", None)])]);
         let llm: Arc<dyn Llm> = mock.clone();
-        let got: Option<P> = json(&llm, Role::Reflex, "п".into(), None, Effort::None).await;
+        let got: Option<P> = json(&llm, Role::Reflex, "п".into(), None, Effort::None, "сфкс").await;
         assert!(got.is_none());
     }
 
@@ -743,6 +771,7 @@ mod tests {
         let llm: Arc<dyn Llm> = Arc::new(crate::llm::LlmClient::new(http, &cfg, store.clone()));
         let out = reflex(
             &llm,
+            &crate::texts::load(std::path::Path::new("config/texts.toml")).expect("texts"),
             50,
             "Любит иронизировать, задаёт вопросы по Rust.",
             "Васян: сыч, ну как тебе мой код?

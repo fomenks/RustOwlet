@@ -253,6 +253,8 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         // с exec:true, которых в прочих сценариях нет.
         skill_exec: true,
         skill_exec_timeout: 10,
+        // Тексты — боевой файл репо (cargo test идёт из корня крейта).
+        texts_path: PathBuf::from("config/texts.toml"),
     }
 }
 
@@ -293,6 +295,7 @@ async fn mk_ctx_full(
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: seeded_rng(),
         skills: sych_rs::skills::SkillCache::new(),
+        texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
     })
 }
 
@@ -583,6 +586,7 @@ async fn history_survives_restart_pipeline_level() {
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: seeded_rng(),
         skills: sych_rs::skills::SkillCache::new(),
+        texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
     });
     pipeline::process_message(ctx2.clone(), text_msg(3, "сыч что я говорил?")).await;
     let user_prompt = llm2
@@ -917,6 +921,7 @@ async fn mk_ctx_skills(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>, admin: Opt
         answers: std::sync::atomic::AtomicU64::new(0),
         rng: seeded_rng(),
         skills: sych_rs::skills::SkillCache::new(),
+        texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
     });
     (ctx, dir)
 }
@@ -1096,5 +1101,37 @@ async fn exec_skill_create_rejected_from_chat() {
     assert_eq!(llm.count_asked("skills_author"), 1, "автор поработал зря");
     assert!(!dir.join("custom").exists(), "на диск exec-навык не лёг");
     ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hot-edit текстов без рестарта (перенос в texts.toml — §3.30): правка файла
+/// меняет собираемый промпт на следующем обращении к кэшу; битая правка —
+/// работа на последней хорошей версии (ответы не роняем).
+#[test]
+fn texts_hot_edit_changes_prompt_without_restart() {
+    let dir = std::env::temp_dir().join(format!("sych-it-texts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("texts.toml");
+    let base = std::fs::read_to_string("config/texts.toml").expect("боевой texts.toml");
+    std::fs::write(&path, &base).unwrap();
+    let cache = sych_rs::texts::TextCache::load(&path).expect("копия текстов грузится");
+
+    let prompt_of = |c: &sych_rs::texts::Texts| {
+        sych_rs::llm::prompts::should_answer(&c.prompt, "Васян: как дела")
+    };
+    let before = prompt_of(&cache.get());
+
+    // Правка живая (размер изменился — fingerprint точно другой).
+    std::fs::write(&path, base.replace("Ответ (YES/NO):", "Ответ (YES/NO), сова:")).unwrap();
+    let after = prompt_of(&cache.get());
+    assert!(after.contains("ответ (yes/no), сова:".to_lowercase().as_str())
+        || after.contains("Ответ (YES/NO), сова:"),
+        "правка файла обязана попасть в промпт без рестарта");
+    assert_ne!(before, after);
+
+    // Битый файл — previous-good, не паника.
+    std::fs::write(&path, "[[[").unwrap();
+    let kept = prompt_of(&cache.get());
+    assert_eq!(kept, after, "битый hot-edit обязан оставить последнюю хорошую версию");
     let _ = std::fs::remove_dir_all(&dir);
 }

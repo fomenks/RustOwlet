@@ -38,29 +38,12 @@ fn presence_cache() -> &'static Mutex<HashMap<i64, i64>> {
     CACHE.get_or_init(Default::default)
 }
 
-/// Фразы для «чата без Бати» — дословный порт index.js:90-96 (персона есть персона).
-fn goodbyes() -> &'static [&'static str] {
-    &[
-        "Так, стопэ. Админа не вижу. Благотворительности не будет, я уёбываю!",
-        "Опа, куда это меня занесло? Бати рядом нет, так что я уёбываю!",
-        "Вы че думали, украли бота? Я не работаю в беспризорных приютах. Я уёбываю!",
-        "⚠️ ERROR: ADMIN NOT FOUND. Включаю протокол самоуважения. Я уёбываю!",
-        "Не, ну вы видели? Затащили без спроса. Ну вас нахер, я уёбываю!",
-    ]
-}
-
-/// Отворот в личке — адаптация текста logic.js:203-218: структура та же
-/// («почему так / где потестить»), ссылки Сыча на чужой канал вычищены
-/// (чужая реклама нам не к лицу — docs/03 §3.19).
-const DM_REFUSAL: &str = "В личке я общаюсь только с Админом.\n\n\
-Почему так? Бот отвечает за всё, что генерит, и живёт там, где есть его хозяин: \
-в группах (где Батя состоит) или в его личных сообщениях.\n\n\
-Хочешь поговорить — зови меня в общий чат и пиши «сыч …» там.";
-
 /// Охранная проверка перед разбором сообщения. Вызывается в конвейере сразу
 /// после инжеста/дедупа (инжест — учёт, он безопасен и до решения о выходе).
 pub async fn gate(ctx: &Arc<Ctx>, msg: &Message) -> Decision {
     let Some(admin) = ctx.cfg.admin_user_id else { return Decision::Pass };
+    let t = ctx.texts.get();
+    let c = &t.chat;
 
     // === «ХАТИКО»: админ вышел — уходим следом (index.js:115-122) ===
     if let Some(left) = msg.left_chat_member()
@@ -74,7 +57,7 @@ pub async fn gate(ctx: &Arc<Ctx>, msg: &Message) -> Decision {
                 chat_id: msg.chat.id.0,
                 thread: None,
                 reply_to: None,
-                text: "Батя ушел, и я сваливаю.".into(),
+                text: c.goodbye_admin_left.clone(),
                 markdown: false,
             })
             .await;
@@ -88,8 +71,14 @@ pub async fn gate(ctx: &Arc<Ctx>, msg: &Message) -> Decision {
             Present::Yes => {}
             Present::Absent => {
                 tracing::info!("чат {} без админа — прощальная фраза и выход", msg.chat.id.0);
-                let lines = goodbyes();
-                let phrase = ctx.pick(lines).copied().unwrap_or(lines[0]);
+                let phrase = match ctx.pick(&c.goodbyes) {
+                    Some(p) => p.clone(),
+                    None => {
+                        tracing::warn!("goodbyes пусты (texts.toml) — выхожу без фразы");
+                        ctx.tg.clone().leave_chat(msg.chat.id.0).await;
+                        return Decision::Handled;
+                    }
+                };
                 let _ = ctx
                     .tg
                     .clone()
@@ -120,13 +109,19 @@ pub async fn gate(ctx: &Arc<Ctx>, msg: &Message) -> Decision {
     // === ЛС чужака: стук админу + отворот-поворот (logic.js:186-218) ===
     if msg.chat.is_private() && msg.chat.id.0 != admin {
         let Some(from) = msg.from.as_ref() else { return Decision::Pass };
-        let sender = format!(
-            "@{} ({})",
-            from.username.clone().unwrap_or_else(|| "нет".into()),
-            from.first_name
+        let sender = crate::texts::render(
+            &c.dm_sender,
+            &[
+                ("username", from.username.as_deref().unwrap_or(&c.dm_no_username)),
+                ("name", &from.first_name),
+            ],
         );
         let text = msg.text().or(msg.caption()).unwrap_or_default();
-        let content = if text.trim().is_empty() { "📎 [Прислал файл или стикер]".to_string() } else { format!("💬 {text}") };
+        let content = if text.trim().is_empty() {
+            c.dm_file.clone()
+        } else {
+            crate::texts::render(&c.dm_text, &[("text", text)])
+        };
         let _ = ctx
             .tg
             .clone()
@@ -134,7 +129,7 @@ pub async fn gate(ctx: &Arc<Ctx>, msg: &Message) -> Decision {
                 chat_id: admin,
                 thread: None,
                 reply_to: None,
-                text: format!("📩 ЛС от {sender}:\n{content}"),
+                text: crate::texts::render(&c.dm_report, &[("sender", &sender), ("content", &content)]),
                 markdown: false,
             })
             .await;
@@ -150,7 +145,7 @@ pub async fn gate(ctx: &Arc<Ctx>, msg: &Message) -> Decision {
                     chat_id: msg.chat.id.0,
                     thread: None,
                     reply_to: None,
-                    text: DM_REFUSAL.into(),
+                    text: c.dm_refusal.clone(),
                     markdown: true,
                 })
                 .await;
@@ -202,6 +197,8 @@ async fn admin_present(ctx: &Arc<Ctx>, chat_id: i64, admin: i64) -> Present {
 /// когда чат встречен впервые (проверка has_chat — до инжеста).
 pub async fn alert_new_chat(ctx: &Arc<Ctx>, msg: &Message, text: &str) {
     let Some(admin) = ctx.cfg.admin_user_id else { return };
+    let t = ctx.texts.get();
+    let c = &t.chat;
     let chat_id = msg.chat.id.0;
     if chat_id == admin {
         return; // сам админ себе не стучит
@@ -213,19 +210,33 @@ pub async fn alert_new_chat(ctx: &Arc<Ctx>, msg: &Message, text: &str) {
         .or_else(|| msg.chat.first_name())
         .unwrap_or("Unknown");
     let inviter = msg.from.as_ref().map(|u| {
-        format!("@{} ({})", u.username.clone().unwrap_or_else(|| "нет".into()), u.first_name)
+        crate::texts::render(
+            &c.dm_sender,
+            &[
+                ("username", u.username.as_deref().unwrap_or(&c.dm_no_username)),
+                ("name", &u.first_name),
+            ],
+        )
     });
-    let mut alert = format!("🔔 НОВЫЙ КОНТАКТ!\n\n📂 Чат: {title}\n🆔 ID: {chat_id}\n");
+    let mut alert = crate::texts::render(
+        &c.alert_new,
+        &[("title", title), ("chat_id", &chat_id.to_string())],
+    );
     match (&inviter, msg.chat.is_private()) {
-        (Some(who), true) => alert.push_str(&format!("👤 Написал: {who}\n💬 Текст: {text}")),
+        (Some(who), true) => {
+            alert.push_str(&crate::texts::render(&c.alert_wrote, &[("who", who), ("text", text)]))
+        }
         (Some(who), false) => {
             let added_bot = msg
                 .new_chat_members()
                 .is_some_and(|users| users.iter().any(|u| u.id.0 as i64 == ctx.bot_user_id));
             if added_bot {
-                alert.push_str(&format!("👋 Меня добавил: {who}\n👥 Тип: Группа/Канал"));
+                alert.push_str(&crate::texts::render(&c.alert_added, &[("who", who)]));
             } else {
-                alert.push_str(&format!("👤 Активация: {who}\n💬 Сообщение: {text}"));
+                alert.push_str(&crate::texts::render(
+                    &c.alert_activated,
+                    &[("who", who), ("text", text)],
+                ));
             }
         }
         (None, _) => {}
@@ -344,6 +355,7 @@ mod tests {
             answers: AtomicU64::new(0),
             rng: Arc::new(Mutex::new(rand::rngs::StdRng::seed_from_u64(1))),
             skills: crate::skills::SkillCache::new(),
+            texts: Arc::new(crate::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
         })
     }
 
@@ -431,7 +443,8 @@ mod tests {
             "text": serde_json::Value::Null,
         }));
         assert_eq!(gate(&ctx, &m).await, Decision::Handled);
-        assert_eq!(tg.sent.lock().unwrap()[0].text, "Батя ушел, и я сваливаю.");
+        let want = ctx.texts.get().chat.goodbye_admin_left.clone();
+        assert_eq!(tg.sent.lock().unwrap()[0].text, want);
         assert_eq!(tg.left.lock().unwrap().as_slice(), &[-1001]);
         finish(ctx).await;
     }

@@ -20,6 +20,7 @@ use crate::search;
 use crate::skills;
 use crate::stats;
 use crate::store::{Ingested, Store};
+use crate::texts;
 use crate::tg::{self, OutMsg, TgSender};
 use crate::triggers;
 
@@ -39,6 +40,9 @@ pub struct Ctx {
     pub rng: Arc<std::sync::Mutex<rand::rngs::StdRng>>,
     /// Кэш каталога навыков со сменой по fingerprint (спека «Навыки»).
     pub skills: Arc<skills::SkillCache>,
+    /// Все статические тексты/промпты из config/texts.toml (перенос — §3.30):
+    /// кэш с hot-reload, на каждой сборке ответа отдаёт актуальную версию.
+    pub texts: Arc<texts::TextCache>,
 }
 
 impl Ctx {
@@ -128,6 +132,9 @@ fn chat_kind_str(msg: &Message) -> &'static str {
 async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     let chat_id = msg.chat.id.0;
     let message_id = msg.id.0 as i64;
+    // Тексты/промпты — актуальная версия config/texts.toml (hot-reload, §3.30).
+    let tx = ctx.texts.get();
+    use crate::texts::render as rend;
 
     // [1] Старьё выбрасываем ДО всего остального.
     let now = Utc::now().timestamp();
@@ -143,7 +150,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     // анимированного Сыч не тащил — подпись остаётся единственным сигналом).
     if let Some(st) = msg.sticker()
         && let Some(e) = st.emoji.as_deref() {
-            text.push_str(&format!(" [Отправлен стикер: {e}]"));
+            text.push_str(&rend(&tx.chat.sticker_suffix, &[("emoji", e)]));
         }
     let clean_lower = text.to_lowercase();
     let is_command = text.trim_start().starts_with('/');
@@ -195,7 +202,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
                 chat_id,
                 thread,
                 reply_to: Some(message_id),
-                text: persona::voice_stub(),
+                text: persona::voice_stub(&tx.persona),
                 markdown: false,
             })
             .await?;
@@ -253,7 +260,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
 
     // [17] Точная строка «сыч стата/статистика» — репорт из llm_calls (M1).
     if triggers::is_stats_request(&clean_lower) {
-        let report = stats::render(&ctx.store.stats_today().await?);
+        let report = stats::render(&ctx.store.stats_today().await?, &tx.chat);
         tracing::info!("сыч стата отправлена");
         ctx.tg
             .clone()
@@ -328,14 +335,14 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         match t {
             triggers::Trigger::Coin => {
                 // Порт Math.random() > 0.5 ? "ОРЁЛ" : "РЕШКА".
-                let result = if ctx.roll() > 0.5 { "ОРЁЛ" } else { "РЕШКА" };
-                let answer = roles::flavor(&ctx.llm, "подбросить монетку", result, chat_id).await;
+                let result = if ctx.roll() > 0.5 { &tx.chat.coin_heads } else { &tx.chat.coin_tails };
+                let answer = roles::flavor(&ctx.llm, &tx, &tx.chat.coin_task, result, chat_id).await;
                 return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
             }
             triggers::Trigger::Number(lo, hi) => {
                 let rand = ctx.roll_range(*lo, *hi);
-                let task = format!("выбрать число {lo}-{hi}");
-                let answer = roles::flavor(&ctx.llm, &task, &rand.to_string(), chat_id).await;
+                let task = rend(&tx.chat.number_task, &[("lo", &lo.to_string()), ("hi", &hi.to_string())]);
+                let answer = roles::flavor(&ctx.llm, &tx, &task, &rand.to_string(), chat_id).await;
                 return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
             }
             triggers::Trigger::Who => {
@@ -343,10 +350,10 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
                 // по ключам chats.users (storage.js:164-170), а не всю таблицу users.
                 let members = ctx.store.chat_member_names(chat_id).await.unwrap_or_default();
                 let answer = match ctx.pick(&members) {
-                    None => "Никого не знаю пока.".to_string(),
+                    None => tx.chat.who_empty.clone(),
                     Some(name) => {
-                        let task = format!("выбрать случайного человека из чата на вопрос \"{text}\"");
-                        roles::flavor(&ctx.llm, &task, name, chat_id).await
+                        let task = rend(&tx.chat.who_task, &[("question", &text)]);
+                        roles::flavor(&ctx.llm, &tx, &task, name, chat_id).await
                     }
                 };
                 return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, answer, typing).await;
@@ -365,7 +372,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         should_answer = roles::yes_no(
             &ctx.llm,
             crate::llm::Role::ShouldAnswer,
-            crate::llm::prompts::should_answer(&gate_block),
+            crate::llm::prompts::should_answer(&tx.prompt, &gate_block),
             Some(chat_id),
         )
         .await;
@@ -384,7 +391,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     let mut budget = AnswerBudget::Dialog;
     let mut prompt_text = text.clone();
     if has_media {
-        match prepare_media(ctx, &msg).await {
+        match prepare_media(ctx, &msg, &tx).await {
             MediaFlow::Vision { part, kind } => {
                 parts.push(part);
                 budget = match kind {
@@ -415,7 +422,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
                         chat_id,
                         thread,
                         message_id,
-                        persona::media_stub(),
+                        persona::media_stub(&tx.persona),
                         typing,
                     )
                     .await;
@@ -436,7 +443,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
             .or_else(|| reply_text.as_deref().and_then(media::extract_image_url));
         if let Some(url) = candidate {
             let max_bytes = ctx.cfg.max_media_mb as u64 * 1024 * 1024;
-            match media::fetch_url_image(&ctx.cfg.search_domains_allow, max_bytes, &url).await {
+            match media::fetch_url_image(&ctx.cfg.search_domains_allow, max_bytes, &url, &tx.chat).await {
                 Ok(Prepared::Vision { part, kind }) => {
                     parts.push(part);
                     budget = match kind {
@@ -456,7 +463,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     let mut hits: Vec<search::Hit> = Vec::new();
     let mut search_block = String::new();
     if is_direct && !has_media && parts.is_empty() && prompt_text.chars().count() > 3
-        && roles::search_gate(&ctx.llm, &prompt_text, Some(chat_id)).await {
+        && roles::search_gate(&ctx.llm, &tx.prompt, &prompt_text, Some(chat_id)).await {
             let out = search::search(&ctx.http, &ctx.store, &ctx.cfg, &prompt_text).await;
             if out.is_empty() {
                 tracing::info!("поиск не дал результатов — отвечаю по своим знаниям");
@@ -464,7 +471,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
                 let source = out.source;
                 hits = out.hits;
                 budget = AnswerBudget::Grounded;
-                search_block = crate::llm::prompts::search_block(&hit_triples(&hits));
+                search_block = crate::llm::prompts::search_block(&tx.prompt, &hit_triples(&hits));
                 tracing::info!(count = hits.len(), source = source.as_str(), "поиск инжектирован");
             }
         }
@@ -484,14 +491,16 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     let sender_username = msg.from.as_ref().and_then(|u| u.username.clone());
     let instruction = persona::user_instruction(&ctx.cfg.instructions_path, sender_username.as_deref());
     let personal_info =
-        dossier::personal_info_with_instruction(sender_profile.as_ref(), &instruction);
+        dossier::personal_info_with_instruction(sender_profile.as_ref(), &instruction, &tx.prompt);
 
     // Навыки (спека «Навыки»): hot-reload по fingerprint перед каждой сборкой
     // промпта; блок встаёт после search_block перед репликой (см. prompts).
     // Совпавшие exec-навыки исполняются здесь же — до отправки запроса модели.
     let skills_snapshot = ctx.skills.snapshot(&ctx.cfg.skills_path);
     let sender_is_admin = ctx.cfg.admin_user_id.is_some() && sender_uid == ctx.cfg.admin_user_id;
-    let skills_block = skills::injection_block(&ctx.cfg, &skills_snapshot, &prompt_text, sender_is_admin).await;
+    let skills_block =
+        skills::injection_block(&ctx.cfg, &tx.skills, &skills_snapshot, &prompt_text, sender_is_admin)
+            .await;
 
     let answer_ctx = AnswerCtx {
         chat_id,
@@ -507,7 +516,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         budget,
     };
 
-    let mut reply = roles::answer(&ctx.llm, &ctx.cfg, &answer_ctx).await;
+    let mut reply = roles::answer(&ctx.llm, &ctx.cfg, &tx, &answer_ctx).await;
     // §7.3: после поиска модель вернула пустоту — повтор БЕЗ блока и без
     // второго поиска (двойной поиск = двойная латентность). Блок бывает только
     // без медиа, поэтому parts в повторе заведомо пустой.
@@ -526,27 +535,27 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
             parts: Vec::new(),
             budget: AnswerBudget::Dialog,
         };
-        reply = roles::answer(&ctx.llm, &ctx.cfg, &bare).await;
+        reply = roles::answer(&ctx.llm, &ctx.cfg, &tx, &bare).await;
     }
 
     let reply = match reply {
         Ok(text) => text,
         Err(crate::llm::LlmError::Empty) => {
             tracing::error!("LLM вернула пустоту");
-            report_admin(ctx, chat_id, "⚠️ LLM вернула пустую строку").await;
-            persona::error_reply("503 overloaded")
+            report_admin(ctx, chat_id, &tx.chat.admin_empty).await;
+            persona::error_reply(&tx.persona, "503 overloaded")
         }
         Err(e) => {
             tracing::error!("LLM упала: {e:#}");
-            report_admin(ctx, chat_id, &format!("LLM упала: {e:#}")).await;
-            persona::error_reply(&e.to_string())
+            report_admin(ctx, chat_id, &rend(&tx.chat.admin_fell, &[("err", &format!("{e:#}"))])).await;
+            persona::error_reply(&tx.persona, &e.to_string())
         }
     };
 
     // Строка источников — порт ai.js:290-304: «Нашел тут: [t](u) • …» ≤3.
     let reply = if hits.is_empty() {
         reply
-    } else if let Some(line) = crate::llm::prompts::links_line(&hit_triples(&hits)) {
+    } else if let Some(line) = crate::llm::prompts::links_line(&tx.prompt, &hit_triples(&hits)) {
         format!("{reply}{line}")
     } else {
         reply
@@ -576,24 +585,26 @@ async fn skills_branch(ctx: &Arc<Ctx>, msg: &Message, detected: &[triggers::Trig
     let t = detected.iter().find(|t| matches!(t, triggers::Trigger::SkillCreate(_) | triggers::Trigger::SkillDelete(_)))?;
     if msg.from.as_ref().map(|u| u.id.0 as i64) != Some(admin) {
         tracing::info!("команда навыков от не-админа — вежливый отказ");
-        return Some(skills::denied());
+        return Some(skills::denied(&ctx.texts.get().skills));
     }
     let snap = ctx.skills.snapshot(&ctx.cfg.skills_path);
+    let tx = ctx.texts.get();
+    let k = &tx.skills;
     let answer = match t {
         triggers::Trigger::SkillCreate(request) => {
-            match skills::create_skill(&ctx.llm, &ctx.cfg, &snap, request, chat_id).await {
-                Ok(created) => skills::created_card(&created),
+            match skills::create_skill(&ctx.llm, &ctx.cfg, &ctx.texts.get(), &snap, request, chat_id).await {
+                Ok(created) => skills::created_card(&created, k),
                 Err(reason) => {
                     tracing::warn!("создание навыка не удалось: {reason}");
-                    skills::failed_line(&reason)
+                    skills::failed_line(&reason, k)
                 }
             }
         }
         triggers::Trigger::SkillDelete(name) => match skills::delete_skill(&ctx.cfg.skills_path, &snap, name) {
-            Ok(()) => skills::deleted_card(name),
+            Ok(()) => skills::deleted_card(name, k),
             Err(reason) => {
                 tracing::warn!("удаление навыка не удалось: {reason}");
-                skills::failed_line(&reason)
+                skills::failed_line(&reason, k)
             }
         },
         _ => return None,
@@ -623,11 +634,11 @@ async fn describe_or_placeholder(ctx: &Arc<Ctx>, profile: Option<crate::store::P
         relationship: 50,
     };
     let p = profile.as_ref().unwrap_or(&empty);
-    match dossier::describe_profile(&ctx.llm, p, name, chat_id).await {
+    match dossier::describe_profile(&ctx.llm, &ctx.texts.get(), p, name, chat_id).await {
         Ok(t) => t,
         Err(e) => {
             tracing::error!("describe упал: {e:#}");
-            persona::error_reply(&e.to_string())
+            persona::error_reply(&ctx.texts.get().persona, &e.to_string())
         }
     }
 }
@@ -653,9 +664,12 @@ async fn maybe_react(
     let text = text.to_string();
     let history_block = format_history(history, HISTORY_FOR_GATE);
     // Порт context: последние ~10 сообщений + само сообщение для реакции.
-    let context = format!("{history_block}\nСообщение для реакции: {text}");
+    let context = crate::texts::render(
+        &ctx.texts.get().chat.reaction_ctx,
+        &[("history", &history_block), ("text", &text)],
+    );
     tokio::spawn(async move {
-        let emoji = roles::reaction(&ctx.llm, &context, chat_id).await;
+        let emoji = roles::reaction(&ctx.llm, &ctx.texts.get().prompt, &context, chat_id).await;
         match emoji {
             Some(e) => {
                 let r = ctx.tg.clone().set_reaction(chat_id, message_id, e).await;
@@ -701,7 +715,7 @@ enum MediaFlow {
 
 /// Порт логики media-ветки logic.js:494-560 c нашими улучшениями: лимит
 /// проверяется по метаданным ДО скачивания, MIME-политика — в media::prepare.
-async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message) -> MediaFlow {
+async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message, t: &crate::texts::Texts) -> MediaFlow {
     let max_bytes = ctx.cfg.max_media_mb as u64 * 1024 * 1024;
     let over = |size: Option<u64>| size.is_some_and(|s| s > max_bytes);
 
@@ -724,7 +738,7 @@ async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message) -> MediaFlow {
     };
 
     if over(size) {
-        return MediaFlow::Reject(media::Reject::TooBig.persona_line());
+        return MediaFlow::Reject(media::Reject::TooBig.persona_line(&t.chat));
     }
     // Анимированный стикер: Сыч не качал вовсе — экономим трафик сразу.
     if kind == "sticker" && animated {
@@ -738,12 +752,15 @@ async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message) -> MediaFlow {
             return MediaFlow::Failed;
         }
     };
-    match media::prepare(kind, &mime, bytes.len() as u64, animated, name.as_deref(), &bytes) {
+    match media::prepare(kind, &mime, bytes.len() as u64, animated, name.as_deref(), &bytes, &t.chat) {
         Ok(Prepared::Vision { part, kind }) => MediaFlow::Vision { part, kind },
         Ok(Prepared::TextDoc { name, text }) => {
-            MediaFlow::TextDoc(format!("[Документ {name}]\n{text}"))
+            MediaFlow::TextDoc(crate::texts::render(
+                &t.chat.doc_prefix,
+                &[("name", &name), ("text", &text)],
+            ))
         }
-        Err(r) => MediaFlow::Reject(r.persona_line()),
+        Err(r) => MediaFlow::Reject(r.persona_line(&t.chat)),
     }
 }
 
@@ -780,6 +797,7 @@ async fn handle_command(
     chat_id: i64,
     thread: Option<i32>,
 ) -> Option<()> {
+    let t = ctx.texts.get();
     // getBaseOptions у Сыча: parse_mode Markdown, без реплая (logic.js:73-77).
     let reply = |text: String| {
         let tg = ctx.tg.clone();
@@ -797,15 +815,15 @@ async fn handle_command(
     };
     match cmd {
         "/version" => {
-            reply(format!(
-                "🦉 **Sych Bot**\nВерсия: `v{}`",
-                env!("CARGO_PKG_VERSION")
+            reply(crate::texts::render(
+                &t.chat.version_line,
+                &[("version", env!("CARGO_PKG_VERSION"))],
             ))
             .await;
             Some(())
         }
         "/help" | "/start" => {
-            reply(help_text()).await;
+            reply(help_text(&t.chat)).await;
             Some(())
         }
         "/restart" => {
@@ -822,8 +840,8 @@ async fn handle_command(
             } else {
                 ctx.cfg.restart_cmd.clone()
             };
-            match systemd_restart(&cmd).await {
-                Ok(()) => reply("🔄 Перезагружаюсь...".to_string()).await,
+            match systemd_restart(&cmd, &t.chat).await {
+                Ok(()) => reply(t.chat.restart_reloading.clone()).await,
                 Err(reason) => {
                     reply(format!("🤝 {reason}")).await;
                 }
@@ -834,18 +852,14 @@ async fn handle_command(
             // Дерево навыков со статусами ✓/✗ (спека «Навыки»); snapshot — с
             // hot-reload, свежий скан вложений виден сразу.
             let snap = ctx.skills.snapshot(&ctx.cfg.skills_path);
-            reply(skills::render_tree(&snap)).await;
+            reply(skills::render_tree(&snap, &t.skills)).await;
             Some(())
         }
         "/mute" => {
             let topic_key = topic_key_of(msg);
             let now_muted = ctx.store.toggle_mute(chat_id, &topic_key).await.ok()?;
             tracing::info!(topic_key, now_muted, "/mute переключён");
-            reply(if now_muted {
-                "🦉 Окей молчу".to_string()
-            } else {
-                "🦉 Я тут".to_string()
-            })
+            reply(if now_muted { t.chat.mute_on.clone() } else { t.chat.mute_off.clone() })
             .await;
             Some(())
         }
@@ -853,7 +867,7 @@ async fn handle_command(
             if let Err(e) = ctx.store.reset_chat(chat_id).await {
                 tracing::error!("/reset не прошёл: {e:#}");
             }
-            reply("🦉 Окей, всё забыл, ну было и было".to_string()).await;
+            reply(t.chat.reset_done.clone()).await;
             Some(())
         }
         _ => None,
@@ -869,30 +883,29 @@ async fn handle_command(
 /// на polkit («Interactive authentication required»); для юнита в пользовательском
 /// режиме нужно `systemctl --user restart …`. По умолчанию —
 /// `systemctl restart <unit>.service`. Возвращает Err(причина) для отказной ветки.
-pub async fn systemd_restart(cmd: &str) -> Result<(), String> {
-    run_restart(cmd, in_systemd()).await
+pub async fn systemd_restart(cmd: &str, c: &crate::texts::Chat) -> Result<(), String> {
+    run_restart(cmd, in_systemd(), c).await
 }
 
-async fn run_restart(cmd: &str, under_systemd: bool) -> Result<(), String> {
+async fn run_restart(cmd: &str, under_systemd: bool, c: &crate::texts::Chat) -> Result<(), String> {
+    use crate::texts::render as rend;
     if !under_systemd {
-        return Err("Я сейчас живу не под systemd, перезапустить себя не могу — \
-                    попроси админа поднять меня вручную (systemctl restart или nohup)."
-            .to_string());
+        return Err(c.restart_no_systemd.clone());
     }
     let mut words = cmd.split_whitespace();
-    let prog = words.next().ok_or("пустая команда рестарта")?.to_string();
+    let prog = words.next().ok_or_else(|| c.restart_empty.clone())?.to_string();
     let args: Vec<String> = words.map(str::to_string).collect();
     let out = tokio::task::spawn_blocking(move || {
         std::process::Command::new(&prog).args(&args).output()
     })
     .await
-    .map_err(|e| format!("не запустить systemctl: {e}"))?
-    .map_err(|e| format!("systemctl не стартовал: {e}"))?;
+    .map_err(|e| rend(&c.restart_spawn, &[("err", &e.to_string())]))?
+    .map_err(|e| rend(&c.restart_nostart, &[("err", &e.to_string())]))?;
     if out.status.success() {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(format!("systemctl отказал: {err}"))
+        Err(rend(&c.restart_refused, &[("err", &err)]))
     }
 }
 
@@ -916,34 +929,9 @@ fn systemd_env_set(
     invocation.is_some() || notify.is_some()
 }
 
-/// Справка — дословный порт `logic.js:323-350`.
-fn help_text() -> String {
-    format!(
-        r#"*Вот тебе гайд*
-
-**🦉 Вижу и Слышу:**
-• Кидай войс — я расшифрую текст и напишу краткую суть.
-• Кидай фото или видео — я пойму, что там, и прокомментирую.
-• Я умею гуглить актуальную инфу.
-• Напомню сделать что угодно, чтобы ты не забыл, просто напиши «Сыч напомни [Завтра, в следующий четверг или через пару минут]» — и я поставлю напоминание, или ответь реплаем на сообщение, в котором есть дата или время события.
-
-**🎲 Развлекуха:**
-• "Сыч кинь монетку" — Орел/Решка.
-• "Сыч число 1-(цифра)" — Рандомное число.
-• "Сыч кто из нас (текст)" — Выберу виноватого или счастливчика из чата.
-
-**🕵️ Досье и Память:**
-• "Сыч кто я?" — Мое честное мнение о тебе.
-• "Сыч расскажи про @юзера" — Выдам базу про участника.
-
-**⚙️ Настройки:**
-• /mute — Режим тишины (перестану встревать в разговор сам).
-• /reset — Сброс памяти (если я начал тупить или забыл контекст).
-• /version — Узнать текущую версию бота.
-
-_ver: {}_"#,
-        env!("CARGO_PKG_VERSION")
-    )
+/// Справка — дословный порт `logic.js:323-350` (текст — texts.toml, chat.help_guide).
+fn help_text(c: &crate::texts::Chat) -> String {
+    crate::texts::render(&c.help_guide, &[("ver", env!("CARGO_PKG_VERSION"))])
 }
 
 /// Блок истории для промпта: «Имя: текст», последние n записей (map из ai.js:215).
@@ -989,6 +977,11 @@ fn detect_media_kind(msg: &Message) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// Секция `[chat]` из боевого texts.toml — для тестов рестарта.
+    fn chat() -> crate::texts::Chat {
+        crate::texts::load(std::path::Path::new("config/texts.toml")).expect("texts").chat
+    }
+
     #[test]
     fn pod_systemd_schitaem_sebya_tolko_po_peremennym() {
         // Пустое окружение — не сервис, даже если /run/systemd/system существует.
@@ -999,7 +992,7 @@ mod tests {
 
     #[tokio::test]
     async fn vne_systemd_vezhliviy_otkaz_bez_ubitiya_processa() {
-        let err = run_restart("systemctl restart sych-rs-test.service", false)
+        let err = run_restart("systemctl restart sych-rs-test.service", false, &chat())
             .await
             .expect_err("вне systemd рестарт обязан отказывать");
         assert!(err.contains("не под systemd"), "{err}");
@@ -1008,9 +1001,9 @@ mod tests {
     #[tokio::test]
     async fn otkaz_komandy_prevrashchaetsya_v_prichinu() {
         // Команда есть, но она падает → человек получает причину, паники нет.
-        let err = run_restart("false", true).await.expect_err("false обязан упасть");
+        let err = run_restart("false", true, &chat()).await.expect_err("false обязан упасть");
         assert!(err.contains("отказал") || err.contains("не стартовал"), "{err}");
         // Пустая команда — тоже отказ, а не паника.
-        assert!(run_restart("   ", true).await.is_err());
+        assert!(run_restart("   ", true, &chat()).await.is_err());
     }
 }

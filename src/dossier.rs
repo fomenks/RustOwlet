@@ -69,7 +69,8 @@ async fn batch_inner(ctx: &Arc<Ctx>, chat_id: i64) -> anyhow::Result<bool> {
     }
     let user_ids = distinct_users(&batch.rows);
     let profiles = ctx.store.profiles_of(chat_id, &user_ids).await?;
-    let known = known_info(&profiles);
+    let t = ctx.texts.get();
+    let known = known_info(&profiles, &t.prompt);
     // Формат строки лога — порт ai.js:361: `[ID:userId] Имя: текст`.
     let chat_log = batch
         .rows
@@ -78,7 +79,8 @@ async fn batch_inner(ctx: &Arc<Ctx>, chat_id: i64) -> anyhow::Result<bool> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let Some(out) = roles::archive(&ctx.llm, &known, &chat_log, chat_id, ctx.cfg.effort_archive).await
+    let Some(out) =
+        roles::archive(&ctx.llm, &t, &known, &chat_log, chat_id, ctx.cfg.effort_archive).await
     else {
         return Ok(false);
     };
@@ -109,9 +111,9 @@ fn distinct_users(rows: &[crate::store::ArchiveRow]) -> Vec<i64> {
 }
 
 /// knownInfo для A.4 — порт ai.js:362 (`ID:{uid} -> realName, facts, attitude`).
-fn known_info(profiles: &[Profile]) -> String {
+fn known_info(profiles: &[Profile], pr: &crate::texts::Prompt) -> String {
     if profiles.is_empty() {
-        return "пока нет данных".to_string();
+        return pr.known_empty.clone();
     }
     profiles
         .iter()
@@ -191,7 +193,10 @@ async fn reflex_inner(ctx: &Arc<Ctx>, chat_id: i64, user_id: i64) -> anyhow::Res
     let profile = ctx.store.profile(chat_id, user_id).await?;
     let relationship = profile.as_ref().map(|p| p.relationship).unwrap_or(50);
     let facts = profile.as_ref().map(|p| p.facts.as_str()).unwrap_or("");
-    let Some(out) = roles::reflex(&ctx.llm, relationship, facts, &last_messages, chat_id).await else {
+    let t = ctx.texts.get();
+    let Some(out) =
+        roles::reflex(&ctx.llm, &t, relationship, facts, &last_messages, chat_id).await
+    else {
         tracing::debug!("рефлекс: LLM не дала JSON, репутация не тронута");
         return Ok(());
     };
@@ -222,21 +227,28 @@ async fn reflex_inner(ctx: &Arc<Ctx>, chat_id: i64, user_id: i64) -> anyhow::Res
 
 /// Блок personalInfo для mainChat — порт ai.js:225-235: статус ВРАГ/ХОЛОД/БРАТАН
 /// + факты. Нет профиля — пустая строка (промпт без блока, как у Сыча).
-pub fn personal_info(profile: Option<&Profile>) -> String {
+pub fn personal_info(profile: Option<&Profile>, pr: &crate::texts::Prompt) -> String {
     match profile {
-        Some(p) => prompts::dossier_block(&p.facts, p.relationship),
+        Some(p) => prompts::dossier_block(pr, &p.facts, p.relationship),
         None => String::new(),
     }
 }
 
 /// То же + спец-инструкция пользователя (M3): у Сыча personalInfo собирался как
 /// `СПЕЦ-ИНСТРУКЦИЯ` (ai.js:227) плюс `ДОСЬЕ` (ai.js:228-235) — порядок тот же.
-pub fn personal_info_with_instruction(profile: Option<&Profile>, instruction: &str) -> String {
+pub fn personal_info_with_instruction(
+    profile: Option<&Profile>,
+    instruction: &str,
+    pr: &crate::texts::Prompt,
+) -> String {
     let mut out = String::new();
     if !instruction.trim().is_empty() {
-        out.push_str(&format!("\n!!! СПЕЦ-ИНСТРУКЦИЯ !!!\n{instruction}\n"));
+        out.push_str(&crate::texts::render(
+            &pr.spec_instruction,
+            &[("instruction", instruction.trim())],
+        ));
     }
-    out.push_str(&personal_info(profile));
+    out.push_str(&personal_info(profile, pr));
     out
 }
 
@@ -255,12 +267,14 @@ pub fn profile_json(p: &Profile) -> String {
 /// «Сыч кто я?» / «расскажи про X» — вызов A.8 (роль `describe`).
 pub async fn describe_profile(
     llm: &Arc<dyn Llm>,
+    t: &crate::texts::Texts,
     profile: &Profile,
     display_name: &str,
     chat_id: i64,
 ) -> anyhow::Result<String> {
     let text = roles::describe(
         llm,
+        t,
         display_name,
         &profile_json(profile),
         profile.relationship,
@@ -281,6 +295,10 @@ mod tests {
 
     // ---------- чистые функции ----------
 
+    fn pr() -> crate::texts::Prompt {
+        crate::texts::load(std::path::Path::new("config/texts.toml")).expect("texts").prompt
+    }
+
     #[test]
     fn known_info_ports_scythe_line_format() {
         let profiles = vec![
@@ -300,10 +318,10 @@ mod tests {
             },
         ];
         assert_eq!(
-            known_info(&profiles),
+            known_info(&profiles, &pr()),
             "ID:11 -> Лёха, Работает в IT., Нормальный\nID:22 -> , , "
         );
-        assert_eq!(known_info(&[]), "пока нет данных");
+        assert_eq!(known_info(&[], &pr()), "пока нет данных");
     }
 
     #[test]
@@ -348,7 +366,7 @@ mod tests {
 
     #[test]
     fn personal_info_block_matches_scythe_branches() {
-        assert_eq!(personal_info(None), "");
+        assert_eq!(personal_info(None, &pr()), "");
         let p = |rel: i64, facts: &str| Profile {
             user_id: 1,
             real_name: None,
@@ -356,10 +374,10 @@ mod tests {
             attitude: String::new(),
             relationship: rel,
         };
-        assert!(personal_info(Some(&p(12, "кидалово"))).contains("СТАТУС: ВРАГ (12/100)"));
-        assert!(personal_info(Some(&p(35, ""))).contains("СТАТУС: ХОЛОД (35/100)"));
-        assert!(personal_info(Some(&p(90, ""))).contains("СТАТУС: БРАТАН (90/100)"));
-        let mid = personal_info(Some(&p(55, "")));
+        assert!(personal_info(Some(&p(12, "кидалово")), &pr()).contains("СТАТУС: ВРАГ (12/100)"));
+        assert!(personal_info(Some(&p(35, "")), &pr()).contains("СТАТУС: ХОЛОД (35/100)"));
+        assert!(personal_info(Some(&p(90, "")), &pr()).contains("СТАТУС: БРАТАН (90/100)"));
+        let mid = personal_info(Some(&p(55, "")), &pr());
         assert!(!mid.contains("СТАТУС"), "40<55<80 — без ярлыка, как у Сыча");
         assert!(mid.contains("Факты: Нет"));
     }
@@ -439,6 +457,7 @@ mod tests {
             answers: AtomicU64::new(0),
             rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(7))),
             skills: crate::skills::SkillCache::new(),
+            texts: Arc::new(crate::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
         })
     }
 

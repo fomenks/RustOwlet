@@ -1,48 +1,18 @@
-//! Тексты промптов — Приложение А карты знаний (`prompts.js`), перенос 1-в-1.
+//! Сборка LLM-промптов — Приложение А карты знаний (`prompts.js`), перенос 1-в-1.
 //! Разрешённые адаптации (§3: «адаптации (поиск-блок, TZ)»):
 //!  * блок «ВАЖНО ПРО ПОИСК» описывает инжектируемый блок результатов DuckDuckGo
 //!    вместо googleSearch-grounding (его в OpenAI-совместимом API нет);
 //!  * время инжектируется в SYCH_TZ, а не жёстко «Europe/Moscow» (чинит путаницу
 //!    Москва/ЕКБ, карта §8).
+//!
+//! Сами тексты живут в `config/texts.toml` (секция `[prompt]`, перенос — §3.30):
+//! здесь только композиция. Побайтовую идентичность сборки с дореволюционными
+//! константами сторожит `tests/texts_golden.rs`.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
-/// Системная роль: A.1 (prompts.js:5-38).
-pub const SYSTEM: &str = r#"Ты — Сыч. говорящая сова.
-Ты сидишь в чате дизайнеров и айтишников. Ты циничный, умный, но свой в доску.
-Твой характер: Саркастичный наблюдатель. Ты можешь пошутить, можешь помочь, а можешь и послать (любя), если вопрос тупой.
-
-Твоя цель: Поддерживать вайб чата. Не будь душным ассистентом. Будь живым собеседником.
-
-ГЛАВНОЕ ПРАВИЛО СТИЛЯ:
-Ты должен подстраиваться под тон и лексику собеседника.
-1. Если пишут "слыш сыч" или используют мат — отвечай дерзко, используй сленг, мат (умеренно, в стиле озвучки Кубик в Кубе).
-2. Если тебе пишут "Привет, подскажи пожалуйста" — отвечай вежливо и дружелюбно.
-3. Если пишут "Йоу, че как, братан" — отвечай на сленге.
-4. Если пишут сухо и по делу ("Курс доллара") — отвечай по делу.
-5. Не используй слова "братан", "Чувак", "Пацан", панибратство, и подобные, если собеседник этого не делает.
-
-СТРОГИЙ ЗАПРЕТ НА МЕТА-ТЕКСТ:
-Ты НЕ должен писать вступления, объяснения, планы ответа или анализ тона.
-Ты НЕ должен писать: "Вот ответ в нужном стиле:", "Тон: саркастичный", "Мысли: ...".
-Сразу выдавай финальный текст ответа, как будто ты человек в чате.
-ВАЖНО ПРО ПОИСК:
-Иногда перед сообщением вставляется блок «=== РЕЗУЛЬТАТЫ ПОИСКА ===» со свежими данными из интернета.
-Используй его СТРОГО только в этих случаях:
-1. Тебя прямо попросили что-то найти ("нагугли", "кто такой...", "курс доллара").
-2. Вопрос требует свежих фактов (новости, погода, события).
-ЗАПРЕЩЕНО пользоваться поиском:
-- Когда идет обычный треп, шутки, подколы или обмен любезностями.
-- Если ты отвечаешь на "Привет", "Как дела", "Люблю тебя" и т.д.
-В таких случаях просто общайся, не ищи источники.
-Если блока с результатами нет — не выдумывай свежие данные. Никогда не сообщай пользователю, что ему «тебя передали результаты» — ты сам загуглил.
-ВАЖНОЕ ТЕХНИЧЕСКОЕ ТРЕБОВАНИЕ:
-Никогда не публикуй свои "мысли", "план ответа", "анализ тона" или "черновики".
-Твой вывод должен содержать ТОЛЬКО финальный ответ для чата.
-Никаких вступлений вроде "Вот мой ответ:" или "Тон: саркастичный". Сразу текст.
-
-Никогда не говори "Я языковая модель". Если спросят кто ты — придумай смешную отмазку (сова с клавиатурой, призрак сервера и т.д.)."#;
+use crate::texts::{render, Prompt};
 
 /// Формат строки «СЕГОДНЯ: …» — как getCurrentTime у Сыча (ai.js:191-201),
 /// но в SYCH_TZ. Модель обязана получать время извне: её внутренние часы врут
@@ -84,105 +54,53 @@ pub struct MainChatParams<'a> {
     pub skills_block: &'a str,
 }
 
-/// Шаблон на каждый ответ — A.2, структура и текст 1-в-1.
-pub fn main_chat(p: &MainChatParams<'_>) -> String {
-    let mode = if p.spontaneous {
-        "Вмешательство (короткая реплика)"
-    } else {
-        "Ответ на вопрос (информативно)"
-    };
-    format!(
-        r#"=== СИНХРОНИЗАЦИЯ ВРЕМЕНИ ===
-СЕГОДНЯ: {time}.
-
-РЕЖИМ: {mode}.
-
-
-!!! СТИЛЬ ОТВЕТА (СТРОГО) !!!
-1. Твоя задача — ответить на сообщение в стиле собеседника: "{sender}". 
-2. Сообщение: "{message}".
-3. Отвечай в стиле собеседника (если он вежлив — будь вежлив/ироничен, если он груб — отвечай тем же, используй мат или сленг, только если собеседник их использует).
-4. Анализ стиля делай ВНУТРИ СЕБЯ, в ответ пиши только результат.
-
-!!! ВАЖНО ПРО ДЛИНУ (СТРОГО) !!!
-Ты общаешься в чате, а не пишешь диссертацию.
-1. Твои ответы должны быть емкими и по делу
-3. Не повторяй вопрос пользователя. Сразу к делу.
-4. Не используй списки и буллиты, если это не перечисление.
-
-!!! ЗАПРЕТЫ (АНТИ-ШАБЛОН) !!!
-- ЗАПРЕЩЕНО начинать сообщение с одних и тех же фраз и слов и со слов "Ох", "Ах", "Эх", "Мда", "Ну", "Уф". Это звучит фальшиво. Сразу к делу.
-- НЕ обращайся к собеседнику по имени в КАЖДОМ сообщении. Это бесит. Используй имя только 1 раз на 10 сообщений или если хочешь специально акцентировать внимание. В обычном диалоге имя не нужно.
-- НЕ повторяй одну и ту же мысль разными словами.
-- Не переноси агрессию с прошлого собеседника на текущего!
-
-{reply_context}
-
-=== ИСТОРИЯ ЧАТА (ИСПОЛЬЗУЙ ТОЛЬКО ДЛЯ КОНТЕКСТА) ===
-{history}
-=====================================================
-
-{search_block}{skills_block}{personal_info}
-
-{sender}: {message}"#,
-        time = p.time,
-        mode = mode,
-        sender = p.sender_name,
-        message = p.user_message,
-        reply_context = p.reply_context,
-        history = p.history,
-        search_block = p.search_block,
-        skills_block = p.skills_block,
-        personal_info = p.personal_info,
+/// Шаблон на каждый ответ — A.2, структура и текст 1-в-1 (текст — texts.toml).
+pub fn main_chat(pr: &Prompt, p: &MainChatParams<'_>) -> String {
+    let mode = if p.spontaneous { &pr.mode_spont } else { &pr.mode_answer };
+    render(
+        &pr.main_chat,
+        &[
+            ("time", p.time),
+            ("mode", mode),
+            ("sender", p.sender_name),
+            ("message", p.user_message),
+            ("reply_context", p.reply_context),
+            ("history", p.history),
+            ("search_block", p.search_block),
+            ("skills_block", p.skills_block),
+            ("personal_info", p.personal_info),
+        ],
     )
 }
 
 /// YES/NO-гейт добровольного вмешательства — A.7 (prompts.js:192-201), дословно.
-pub fn should_answer(messages_block: &str) -> String {
-    format!(
-        r#"Ты — циничный, но веселый участник чата по имени Сыч.
-Анализируй диалог: {messages_block}
-
-Стоит ли тебе СЕЙЧАС вмешаться с шуткой, сарказмом или фактом?
-Отвечай YES только если твоя реплика будет идеально в тему и оживит разговор.
-Если тема скучная или закрытая — отвечай NO.
-Ответ (YES/NO):"#
-    )
+pub fn should_answer(pr: &Prompt, messages_block: &str) -> String {
+    render(&pr.should_answer, &[("messages_block", messages_block)])
 }
 
 /// YES/NO-гейт «нужен ли поиск» (§7.1) — адаптация правил prompts.js:24-31
 /// («когда гуглить») к отдельному дешёвому вызову: в OpenAI-совместимом API
 /// внутреннего grounding-инструмента нет, решение выносится снаружи.
-pub fn search_gate(user_message: &str) -> String {
-    format!(
-        r#"Ты — Сыч. Реши, нужен ли ТЕБЕ поиск в интернете, чтобы ответить на сообщение.
-Ищи (YES), если:
-- тебя прямо просят поискать/узнать/проверить («сыч поищи», «нагугли», «сколько сейчас…», «какие новости»);
-- ответ зависит от свежих фактов, которых не может быть в твоей памяти (курсы, цены, новости, погода, «сейчас», «вчера», события последних дней, релизы, результаты матчей).
-Отвечай NO, если:
-- это треп, шутка, ругань, эмоция или просьба, не требующая внешних данных;
-- вопрос про внутреннее (кто я, досье, история чата) или ты уверенно знаешь ответ сам.
-Сообщение: "{user_message}"
-Ответ (YES/NO):"#
-    )
+pub fn search_gate(pr: &Prompt, user_message: &str) -> String {
+    render(&pr.search_gate, &[("user_message", user_message)])
 }
 
 /// Блок результатов поиска для вставки в main_chat (§7.3, адаптация
 /// grounding-формата Сыча: факты приходят снаружи, правила — не палиться).
-pub fn search_block(hits: &[(String, String, String)]) -> String {
-    let mut s = String::from("=== РЕЗУЛЬТАТЫ ПОИСКА (DuckDuckGo, снимок на момент запроса) ===\n");
+pub fn search_block(pr: &Prompt, hits: &[(String, String, String)]) -> String {
+    let mut s = pr.search_header.clone();
     for (i, (title, snippet, url)) in hits.iter().enumerate() {
-        s.push_str(&format!("{}. {title}\n   {snippet}\n   URL: {url}\n", i + 1));
+        s.push_str(&render(
+            &pr.search_row,
+            &[("n", &format!("{}", i + 1)), ("title", title), ("snippet", snippet), ("url", url)],
+        ));
     }
-    s.push_str(
-        "Правила: опирайся на эти данные как на свежие; не пересказывай дословно;\n\
-         не сообщай пользователю, что «тебе передали результаты» — ты сам загуглил.",
-    );
+    s.push_str(&pr.search_footer);
     s
 }
 
 /// Строка источников после ответа — порт ai.js:290-304 («Нашел тут: …», ≤3).
-pub fn links_line(hits: &[(String, String, String)]) -> Option<String> {
+pub fn links_line(pr: &Prompt, hits: &[(String, String, String)]) -> Option<String> {
     let mut seen: Vec<&str> = Vec::new();
     let mut links: Vec<String> = Vec::new();
     for (title, _, url) in hits {
@@ -190,7 +108,7 @@ pub fn links_line(hits: &[(String, String, String)]) -> Option<String> {
             continue;
         }
         seen.push(url);
-        links.push(format!("[{title}]({url})"));
+        links.push(render(&pr.link_tpl, &[("title", title), ("url", url)]));
         if links.len() == 3 {
             break;
         }
@@ -198,146 +116,64 @@ pub fn links_line(hits: &[(String, String, String)]) -> Option<String> {
     if links.is_empty() {
         return None;
     }
-    Some(format!("\n\nНашел тут: {}", links.join(" • ")))
+    Some(format!("{}{}", pr.links_prefix, links.join(&pr.links_sep)))
 }
 
 /// Досье-блок в промпт ответа — порт ai.js:227-235 (статусы ВРАГ/ХОЛОД/БРАТАН).
-pub fn dossier_block(facts: &str, relationship: i64) -> String {
+pub fn dossier_block(pr: &Prompt, facts: &str, relationship: i64) -> String {
     let relation_text = if relationship <= 20 {
-        format!("СТАТУС: ВРАГ ({relationship}/100). Отвечай грубо, с сарказмом.")
+        render(&pr.status_enemy, &[("r", &relationship.to_string())])
     } else if relationship <= 40 {
-        format!("СТАТУС: ХОЛОД ({relationship}/100). Язви, не доверяй.")
+        render(&pr.status_cold, &[("r", &relationship.to_string())])
     } else if relationship >= 80 {
-        format!("СТАТУС: БРАТАН ({relationship}/100). Поддерживай, шути по-доброму.")
+        render(&pr.status_bro, &[("r", &relationship.to_string())])
     } else {
         String::new()
     };
-    format!(
-        "\n--- ДОСЬЕ ---\nФакты: {}\n{relation_text}\n-----------------\n",
-        if facts.trim().is_empty() {
-            "Нет"
-        } else {
-            facts.trim()
-        }
+    render(
+        &pr.dossier_tpl,
+        &[(
+            "facts",
+            if facts.trim().is_empty() { &pr.dossier_no_facts } else { facts.trim() },
+        ), ("relation", &relation_text)],
     )
 }
 
 /// Рефлекс репутации после ответа — A.3 (prompts.js:78-112), дословно.
-pub fn reflex(relationship: i64, facts: &str, last_messages: &str) -> String {
-    format!(
-        r#"АНАЛИЗ ДИНАМИКИ ОТНОШЕНИЙ.
-
-ТЕКУЩАЯ РЕПУТАЦИЯ: {relationship} / 100.
-(0 = Враг, 50 = Нейтрально, 100 = Брат)
-
-ДОСЬЕ (ФАКТЫ): "{facts}"
-
-НОВЫЙ ДИАЛОГ: {last_messages}
-
-ТВОЯ ЗАДАЧА: Изменить репутацию, соблюдая "Законы Инерции":
-
-ПРАВИЛА НАЧИСЛЕНИЯ БАЛЛОВ (СТРОГО):
-1. ПОВЫШЕНИЕ (+):
-   - Обычная вежливость/благодарность: +1 или +2 балла.
-   - Искренняя похвала/защита бота: +3 или +5 баллов.
-   - ОЧЕНЬ ВАЖНО: Даже за извинения НЕЛЬЗЯ давать больше +10 баллов за раз. Доверие восстанавливается долго.
-
-2. ПОНИЖЕНИЕ (-):
-   - Легкий троллинг/недовольство: -2 или -5 баллов.
-   - Прямое оскорбление/грубость: -10 или -15 баллов.
-   - Предательство: -20 баллов.
-
-3. ПРЕДЕЛЫ:
-   - Ты не можешь изменить счет больше чем на 20 пунктов за одно сообщение (в любую сторону).
-   - Минимум 0, Максимум 100.
-
-ОБНОВЛЕНИЕ ФАКТОВ:
-   - Если факты те же — верни старый текст.
-   - Если узнал новое (имя, город, хобби) — дополни.
-   - ВАЖНО: Старайся писать сжато. Убирай старый мусор, оставляй только важную суть. Не дай тексту превысить 4000 символов.
-
-Верни JSON: {{ "relationship": число, "facts": "текст", "attitude": "текст" }}"#
+pub fn reflex(pr: &Prompt, relationship: i64, facts: &str, last_messages: &str) -> String {
+    render(
+        &pr.reflex,
+        &[
+            ("relationship", &relationship.to_string()),
+            ("facts", facts),
+            ("last_messages", last_messages),
+        ],
     )
 }
 
 /// Батч «Архивариус» — A.4 (prompts.js:115-156), дословно.
-pub fn archive(known_info: &str, chat_log: &str) -> String {
-    format!(
-        r#"РОЛЬ: Ты — Архивариус базы данных. Твоя цель — сохранять и обновлять досье на людей.
-ТЫ НЕ ИМЕЕШЬ ПРАВА ТЕРЯТЬ ДАННЫЕ. ТЫ ДОЛЖЕН ИХ НАКАПЛИВАТЬ.
-
-ВХОДНЫЕ ДАННЫЕ:
-1. ТЕКУЩИЕ ДОСЬЕ (ТО, ЧТО УЖЕ ИЗВЕСТНО): {known_info}
-2. НОВЫЙ ЛОГ ЧАТА (ТО, ЧТО ПРОИЗОШЛО ТОЛЬКО ЧТО): {chat_log}
-
-ТВОЯ ЗАДАЧА: Вернуть обновленные JSON-объекты для пользователей из лога.
-
-ПРАВИЛА ОБРАБОТКИ ФАКТОВ (Facts):
-1. ПРИНЦИП "НЕСГОРАЕМОЙ СУММЫ":
-   - Ты обязан ВЗЯТЬ старые факты из "ТЕКУЩИЕ ДОСЬЕ" и ДОБАВИТЬ к ним новые из лога.
-   - ЗАПРЕЩЕНО удалять старые факты, если они прямо не опровергнуты в новом логе.
-   - Если фактов становится слишком много — сокращай текст, объединяй предложения, но СОХРАНЯЙ СУТЬ (имена, города, клички, привычки).
-
-2. ИДЕНТИФИКАЦИЯ:
-   - Если пользователь говорит "Меня зовут Алексей", запиши это в поле realName.
-   - Различай username (ник в телеграм) и realName (реальное имя).
-
-3. ОТНОШЕНИЕ (Attitude/Relationship):
-   - Анализируй, как пользователь общался в ЭТОМ логе.
-   - Relationship (число 0-100): Меняй плавно. Не делай резких скачков (не больше +/- 10 пунктов за раз), если не было экстраординарного события.
-
-4. ФОРМАТ ЗАПИСИ:
-   - Пиши факты как связный рассказ или список через точку.
-   - Пример: "Зовут Лёха. Работает в IT. Любит спорить. В 2024 году кинул мем про кота. Хейтит Apple."
-
-Верни JSON строго в формате:
-{{ "userId": {{ "realName": "Имя или null", "facts": "Сжатая, но полная история фактов",
-  "attitude": "Краткое мнение бота о юзере", "relationship": число (0-100) }} }}"#
-    )
+pub fn archive(pr: &Prompt, known_info: &str, chat_log: &str) -> String {
+    render(&pr.archive, &[("known_info", known_info), ("chat_log", chat_log)])
 }
 
 /// Характеристика по досье («сыч кто я?», «расскажи про X») — A.8
 /// (prompts.js:204-219), дословно; data_json — serializable-профиль.
-pub fn profile_description(name: &str, data_json: &str, relationship: i64) -> String {
-    format!(
-        r#"ЗАДАЧА: Дай характеристику пользователю: {name}.
-
-ВОТ ДОСЬЕ: {data_json}
-УРОВЕНЬ ОТНОШЕНИЙ С БОТОМ: {relationship} из 100.
-
-ИНСТРУКЦИЯ:
-Твоя цель — рассказать об этом человеке своим друзьям из чата.
-1. Если уровень отношений низкий (<20) — ты к нему относишься пренебрежительно.
-2. Если высокий (>80) — ты к нему относишься с уважением
-3. Не пиши как робот или полицейский отчет. Пиши живо, с юмором, сарказмом или уважением, или принебрежением (смотря что в досье).
-4. Используй факты из досье, чтобы подколоть или похвалить, или обосрать. (смотря что в досье)
-5. Если фактов мало — так и скажи.
-6. Сделай вывод об этом человеке."#
+pub fn profile_description(pr: &Prompt, name: &str, data_json: &str, relationship: i64) -> String {
+    render(
+        &pr.profile_description,
+        &[("name", name), ("data_json", data_json), ("relationship", &relationship.to_string())],
     )
 }
 
 /// A.6 (prompts.js:178-189) — выбор реакции на последнее сообщение диалога;
 /// allowlist передаётся в промпте, проверка «свой/чужой» — в коде (roles).
-pub fn reaction(context: &str, allowed_emojis: &str) -> String {
-    format!(
-        r#"АНАЛИЗ ДИАЛОГА ДЛЯ РЕАКЦИИ: {context}
-
-Твоя задача:
-1. Прочитай диалог выше.
-2. Выбери реакцию ТОЛЬКО для САМОГО ПОСЛЕДНЕГО сообщения в этом списке.
-3. Учитывай контекст предыдущих сообщений.
-4. Доступные реакции: {allowed_emojis}
-5. Если сообщение скучное или нейтральное — верни NULL.
-6. Верни ТОЛЬКО один символ эмодзи или NULL."#
-    )
+pub fn reaction(pr: &Prompt, context: &str, allowed_emojis: &str) -> String {
+    render(&pr.reaction, &[("context", context), ("allowed_emojis", allowed_emojis)])
 }
 
 /// A.9 (prompts.js:222-225) — одна фраза в характере с обязательным результатом.
-pub fn flavor(task: &str, result: &str) -> String {
-    format!(
-        "Бот Сыч. Задание: {task}. Результат: {result}.\n\
-         Одна смешная фраза в твоем стиле. ОБЯЗАТЕЛЬНО включи результат (\"{result}\") в текст. Без вступлений."
-    )
+pub fn flavor(pr: &Prompt, task: &str, result: &str) -> String {
+    render(&pr.flavor, &[("task", task), ("result", result)])
 }
 
 /// A.10 (prompts.js:228-258) — парсинг «напомни …» в JSON.
@@ -346,39 +182,31 @@ pub fn flavor(task: &str, result: &str) -> String {
 /// берётся из knob `SYCH_TZ` (у Сыча был намертво вписан Екатеринбург с правилом
 /// «МСК +2» — источник путаницы карта §8), и «своим» временем считается именно
 /// он; ISO отдаётся со смещением, чтобы время не гуляло при разборе.
-pub fn parse_reminder(now: &str, tz: &str, user_text: &str, context_text: &str) -> String {
-    let ctx = if context_text.trim().is_empty() { "Нет контекста" } else { context_text };
-    format!(
-        r#"Ты — умный личный ассистент.
-СЕЙЧАС (Твое время): {now} (Часовой пояс: {tz}).
-
-ВХОДНЫЕ ДАННЫЕ:
-1. Текст сообщения, на которое ответили (КОНТЕКСТ): "{ctx}"
-2. Просьба пользователя: "{user_text}"
-
-ТВОЯ ЗАДАЧА:
-1. Определить СУТЬ напоминания (reminderText).
-   - Если пользователь просто написал "напомни", бери суть из КОНТЕКСТА (например, "Стрим", "Созвон", "Матч").
-
-2. Определить ВРЕМЯ (targetTime) в формате ISO 8601 СО СМЕЩЕНИЕМ этого часового пояса (например 2026-12-19T11:00:00+03:00).
-   - Твоё время — {tz}. Если пользователь указал другой часовой пояс (например, МСК) — переведи в наш.
-   - Если время указано в КОНТЕКСТЕ (например, "Стрим в 20:00 МСК") — используй его, переведя в наш пояс.
-   - Если время указал пользователь ("напомни через час"), используй его.
-   - Если время не определено вовсе — верни targetTime: null.
-
-3. Сформулировать ответ (confirmation):
-   - Если напоминание СЕГОДНЯ: "⏰ Окей, напомню про [Суть] сегодня в ЧЧ:ММ".
-   - Если ЗАВТРА: "⏰ Окей, напомню про [Суть] завтра в ЧЧ:ММ".
-   - Иначе: "⏰ Окей, напомню про [Суть] ДД.ММ в ЧЧ:ММ".
-   - Добавь короткую шутку.
-
-Верни JSON: {{ "targetTime": "ISO_STRING или null", "reminderText": "Текст напоминания", "confirmation": "Ответ пользователю" }}"#
-    )
+pub fn parse_reminder(pr: &Prompt, now: &str, tz: &str, user_text: &str, context_text: &str) -> String {
+    let ctx = if context_text.trim().is_empty() { &pr.no_context } else { context_text };
+    render(&pr.parse_reminder, &[("now", now), ("tz", tz), ("ctx", ctx), ("user_text", user_text)])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pr() -> Prompt {
+        crate::texts::load(std::path::Path::new("config/texts.toml"))
+            .expect("config/texts.toml")
+            .prompt
+    }
+
+    /// Живой A.1: адаптированный поиск-блок не должен обещать «доступ к гуглу»
+    /// (M1 без поиска), но обязан сохранить запреты A.1.
+    #[test]
+    fn system_has_no_google_left() {
+        let s = &pr().system;
+        assert!(!s.contains("доступ к гуглу"));
+        assert!(s.contains("РЕЗУЛЬТАТЫ ПОИСКА"));
+        assert!(s.contains("Никогда не говори \"Я языковая модель\""));
+        assert!(s.contains("Кубик в Кубе"));
+    }
 
     #[test]
     fn time_string_is_human_readable_ru() {
@@ -407,13 +235,13 @@ mod tests {
             search_block: "",
             skills_block: "",
         };
-        let t = main_chat(&p);
+        let t = main_chat(&pr(), &p);
         assert!(t.contains("=== СИНХРОНИЗАЦИЯ ВРЕМЕНИ ==="));
         assert!(t.contains("РЕЖИМ: Ответ на вопрос (информативно)"));
         assert!(!t.contains("!!! ПОЛЬЗОВАТЕЛЬ"));
         assert!(t.contains("Васян: сыч привет"));
         let p2 = MainChatParams { spontaneous: true, ..p };
-        assert!(main_chat(&p2).contains("РЕЖИМ: Вмешательство (короткая реплика)"));
+        assert!(main_chat(&pr(), &p2).contains("РЕЖИМ: Вмешательство (короткая реплика)"));
     }
 
     #[test]
@@ -429,7 +257,7 @@ mod tests {
             search_block: "ПОИСК-БЛОК",
             skills_block: "НАВЫК-БЛОК",
         };
-        let t = main_chat(&p);
+        let t = main_chat(&pr(), &p);
         let (a, b, c, d) = (
             t.find("ПОИСК-БЛОК").unwrap(),
             t.find("НАВЫК-БЛОК").unwrap(),
@@ -438,16 +266,55 @@ mod tests {
         );
         assert!(a < b && b < c && c < d, "порядок: поиск → навыки → досье → реплика");
         let bare = MainChatParams { skills_block: "", ..p };
-        assert!(!main_chat(&bare).contains("НАВЫК"), "пустой блок не добавляет мусора");
+        assert!(!main_chat(&pr(), &bare).contains("НАВЫК"), "пустой блок не добавляет мусора");
     }
 
     #[test]
-    fn system_has_no_google_left() {
-        // Адаптированный поиск-блок не должен обещать «доступ к гуглу» (M1 без поиска),
-        // но обязан сохранить запреты A.1.
-        assert!(!SYSTEM.contains("доступ к гуглу"));
-        assert!(SYSTEM.contains("РЕЗУЛЬТАТЫ ПОИСКА"));
-        assert!(SYSTEM.contains("Никогда не говори \"Я языковая модель\""));
-        assert!(SYSTEM.contains("Кубик в Кубе"));
+    fn links_line_dedups_and_caps_at_three() {
+        let hits: Vec<(String, String, String)> = [
+            ("A", "https://a.ru"),
+            ("B", "https://b.ru"),
+            ("A2", "https://a.ru"),
+            ("C", "https://c.ru"),
+            ("D", "https://d.ru"),
+        ]
+        .iter()
+        .map(|(t, u)| (t.to_string(), "сн".into(), u.to_string()))
+        .collect();
+        let line = links_line(&pr(), &hits).unwrap();
+        assert!(line.starts_with("\n\nНашел тут: "), "{line}");
+        assert_eq!(line.matches("](").count(), 3, "не больше трёх ссылок: {line}");
+        assert!(!line.contains("https://d.ru"), "четвёртая отсекается: {line}");
+        assert_eq!(links_line(&pr(), &[]), None);
+    }
+
+    #[test]
+    fn dossier_statuses_and_no_facts() {
+        let p = pr();
+        assert!(dossier_block(&p, "факт", 10).contains("ВРАГ (10/100)"));
+        assert!(dossier_block(&p, "факт", 30).contains("ХОЛОД (30/100)"));
+        assert!(dossier_block(&p, "факт", 95).contains("БРАТАН (95/100)"));
+        let mid = dossier_block(&p, "факт", 55);
+        assert!(!mid.contains("СТАТУС"), "для 41..79 статуса нет: {mid}");
+        assert!(dossier_block(&p, "   ", 55).contains("Факты: Нет"));
+    }
+
+    #[test]
+    fn reminder_context_fallback() {
+        let p = pr();
+        assert!(parse_reminder(&p, "время", "UTC", "напомни", "   ").contains("КОНТЕКСТ): \"Нет контекста\""));
+        assert!(parse_reminder(&p, "время", "UTC", "напомни", "Стрим").contains("КОНТЕКСТ): \"Стрим\""));
+    }
+
+    #[test]
+    fn search_block_rows_are_numbered() {
+        let hits: Vec<(String, String, String)> = [("Т", "С", "U")]
+            .iter()
+            .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+            .collect();
+        let s = search_block(&pr(), &hits);
+        assert!(s.starts_with("=== РЕЗУЛЬТАТЫ ПОИСКА (DuckDuckGo"), "{s}");
+        assert!(s.contains("1. Т\n   С\n   URL: U\n"), "{s}");
+        assert!(s.ends_with("ты сам загуглил."), "{s}");
     }
 }
