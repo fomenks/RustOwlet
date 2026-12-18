@@ -541,4 +541,119 @@ mod tests {
         ctx.store.shutdown().await;
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
+
+    // ---------- живые доказательства §9.2 (реальная модель) ----------
+
+    /// Прогон: `set -a; . ./.env; set +a; cargo test --lib live_reminder -- --ignored --nocapture`.
+    /// ВАЖНО: возвращаем и каталог — убирать надо ЕГО, а не `cfg.db_path.parent()`:
+    /// cfg приходит из `.env`, там боевой `data/sych.db`, и один такой cleanup
+    /// уже снёс живую папку data/ (18.12.2026, восстановили из fd процесса).
+    async fn real_llm(
+        tag: &str,
+    ) -> (
+        Arc<dyn LlmTrait>,
+        crate::config::Config,
+        Store,
+        std::path::PathBuf,
+    ) {
+        let cfg = crate::config::Config::from_env().expect(".env должен быть загружен");
+        let pins = crate::net::parse_pins(&cfg.ip_pins).unwrap();
+        let http = crate::net::build_client(&pins).unwrap();
+        // тег обязателен: параллельные live-тесты не должны делить одну БД.
+        let dir = std::env::temp_dir().join(format!("sych-test-{}-live-{}", std::process::id(), tag));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("sych.db"), cfg.tz).await.unwrap();
+        let llm: Arc<dyn LlmTrait> =
+            Arc::new(crate::llm::LlmClient::new(http, &cfg, store.clone()));
+        (llm, cfg, store, dir)
+    }
+
+    /// Живой прогон A.10: «завтра в 11:00 созвон» обязан превратиться в
+    /// завтрашний 11:00 по SYCH_TZ (не в 11:00 UTC и не в «через час»).
+    #[tokio::test]
+    #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
+    async fn live_reminder_parse_zavtra_v_11() {
+        let (llm, cfg, store, dir) = real_llm("parse").await;
+        let now_str = now_human(&cfg.tz, Utc::now());
+        let parsed = crate::llm::roles::parse_reminder(
+            &llm,
+            &now_str,
+            cfg.tz.name(),
+            "сыч напомни завтра в 11:00 созвон",
+            "",
+            -1,
+        )
+        .await
+        .expect("модель обязана отдать JSON");
+        let ts = resolve_fire_at(parsed.target_time.as_ref(), cfg.tz)
+            .expect("время распарсилось (JSON или фолбэк-парсер)");
+        let got = chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).unwrap();
+        let want = cfg
+            .tz
+            .from_local_datetime(
+                &(chrono::Utc::now().date_naive() + chrono::Duration::days(1))
+                    .and_hms_opt(11, 0, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap();
+        let diff = (got - want.with_timezone(&chrono::Utc)).num_minutes().abs();
+        println!(
+            "--- parseReminder: fire_at={} (ожидали {}, расхождение {diff} мин), текст «{}», подтверждение «{}»",
+            got.to_rfc3339(),
+            want.to_rfc3339(),
+            parsed.reminder_text,
+            parsed.confirmation
+        );
+        assert!(diff <= 5, "моделю надо поймать «завтра в 11:00» с точностью до 5 мин, {diff}");
+        assert!(parsed.reminder_text.contains("созвон") || !parsed.reminder_text.is_empty());
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Живой прогон всей ветки: handle() → INSERT + подтверждение в характере.
+    #[tokio::test]
+    #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
+    async fn live_reminder_handle_stores_and_confirms() {
+        use rand::SeedableRng as _;
+        let (llm, cfg, store, dir) = real_llm("handle").await;
+        let tg = RecTg::new();
+        let ctx = Arc::new(Ctx {
+            cfg: Arc::new(cfg),
+            store,
+            llm,
+            tg: tg.clone(),
+            bot_user_id: 777,
+            http: reqwest::Client::new(),
+            answers: AtomicU64::new(0),
+            rng: Arc::new(std::sync::Mutex::new(rand::rngs::StdRng::seed_from_u64(1))),
+        });
+        let ok = handle(
+            &ctx,
+            -100,
+            "general",
+            11,
+            9,
+            Some("vasya".into()),
+            "сыч напомни завтра в 11:00 созвон",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(ok, "живая модель обязана поставить напоминание");
+        let due = ctx.store.due_reminders(i64::MAX, 10).await.unwrap();
+        println!(
+            "--- напоминание в БД: text «{}», кому {:?}, когда {}, подтверждение «{}»",
+            due[0].text,
+            due[0].username,
+            chrono::DateTime::<chrono::Utc>::from_timestamp(due[0].fire_at, 0)
+                .unwrap()
+                .to_rfc3339(),
+            tg.sent.lock().unwrap()[0].text
+        );
+        assert_eq!(due[0].username.as_deref(), Some("@vasya"));
+        ctx.store.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

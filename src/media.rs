@@ -575,11 +575,12 @@ mod tests {
 
     /// Прогон: `set -a; . ./.env; set +a; cargo test --lib live_vision -- --ignored --nocapture`.
     /// Красный круг 64×64 и 1-секундное testsrc-видео из протокола §1.
-    async fn real_llm_ctx() -> (Arc<dyn crate::llm::Llm>, crate::config::Config, Store) {
+    async fn real_llm_ctx(tag: &str) -> (Arc<dyn crate::llm::Llm>, crate::config::Config, Store) {
         let cfg = crate::config::Config::from_env().expect(".env должен быть загружен");
         let pins = crate::net::parse_pins(&cfg.ip_pins).unwrap();
         let http = crate::net::build_client(&pins).unwrap();
-        let dir = std::env::temp_dir().join(format!("sych-test-{}-livevision", std::process::id()));
+        // тег: параллельные live-тесты не делят одну БД (миграции не спорят).
+        let dir = std::env::temp_dir().join(format!("sych-test-{}-live-{}", std::process::id(), tag));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("sych.db"), cfg.tz).await.unwrap();
         let llm: Arc<dyn crate::llm::Llm> =
@@ -590,7 +591,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
     async fn live_vision_photo_red_circle() {
-        let (llm, cfg, store) = real_llm_ctx().await;
+        let (llm, cfg, store) = real_llm_ctx("vision-photo").await;
         let bytes = std::fs::read("/tmp/opencode/probe/red_circle.png").unwrap();
         let Prepared::Vision { part, .. } = prepare("photo", "image/png", bytes.len() as u64, false, None, &bytes).unwrap() else {
             panic!("png обязан стать vision-частью");
@@ -617,7 +618,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
     async fn live_vision_video_probe() {
-        let (llm, cfg, store) = real_llm_ctx().await;
+        let (llm, cfg, store) = real_llm_ctx("vision-video").await;
         let bytes = std::fs::read("/tmp/opencode/probe/probe.mp4").unwrap();
         let Prepared::Vision { part, .. } = prepare("video", "video/mp4", bytes.len() as u64, false, None, &bytes).unwrap() else {
             panic!("mp4 обязан стать video_url-частью");

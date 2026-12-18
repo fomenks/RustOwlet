@@ -683,4 +683,38 @@ mod tests {
         let got: Option<P> = json(&llm, Role::Reflex, "п".into(), None, Effort::None).await;
         assert!(got.is_none());
     }
+
+    // ---------- живое доказательство §3.27 (JSON-роль через шлюз) ----------
+
+    /// Прогон: `set -a; . ./.env; set +a; cargo test --lib live_llm_json -- --ignored --nocapture`.
+    /// До фикса давало `None` (шлюз отвечал 500 на response_format=json_object).
+    #[tokio::test]
+    #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
+    async fn live_llm_json_role_reflex_vozvraschaetsya() {
+        use crate::store::Store;
+        let cfg = crate::config::Config::from_env().expect(".env должен быть загружен");
+        let pins = crate::net::parse_pins(&cfg.ip_pins).unwrap();
+        let http = crate::net::build_client(&pins).unwrap();
+        let dir = std::env::temp_dir().join(format!("sych-test-{}-livereflex", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("sych.db"), cfg.tz).await.unwrap();
+        let llm: Arc<dyn Llm> = Arc::new(crate::llm::LlmClient::new(http, &cfg, store.clone()));
+        let out = reflex(
+            &llm,
+            50,
+            "Любит иронизировать, задаёт вопросы по Rust.",
+            "Васян: сыч, ну как тебе мой код?
+Сыч: Работает — уже хорошо. Но имена переменных как из рандома.",
+            -7,
+        )
+        .await
+        .expect("JSON-роль обязана вернуться после авто-отключения response_format");
+        println!(
+            "--- reflex: relationship={:?} delta-намерение, факты «{}»",
+            out.relationship,
+            out.facts
+        );
+        store.shutdown().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
