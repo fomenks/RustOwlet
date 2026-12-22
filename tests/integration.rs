@@ -233,6 +233,16 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         buffer_size: 20,
         max_media_mb: 20,
         search_domains_allow: String::new(),
+        live_enabled: true,
+        reader_enabled: true,
+        default_city: "Тестоградск".into(),
+        read_max_pages: 3,
+        read_max_bytes: 600_000,
+        read_timeout_s: 12,
+        read_max_chars: 6_000,
+        geocode_base: "https://geocoding-api.open-meteo.com".into(),
+        meteo_base: "https://api.open-meteo.com".into(),
+        cbr_url: "https://www.cbr.ru/scripts/XML_daily.asp".into(),
         search_ddg_base: "https://html.duckduckgo.com/html".into(),
         search_wiki_base: "https://ru.wikipedia.org".into(),
         reflex_every: 1,
@@ -296,6 +306,7 @@ async fn mk_ctx_full(
         rng: seeded_rng(),
         skills: sych_rs::skills::SkillCache::new(),
         texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
+live: sych_rs::sources::builtin_arc(),
     })
 }
 
@@ -587,6 +598,7 @@ async fn history_survives_restart_pipeline_level() {
         rng: seeded_rng(),
         skills: sych_rs::skills::SkillCache::new(),
         texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
+live: sych_rs::sources::builtin_arc(),
     });
     pipeline::process_message(ctx2.clone(), text_msg(3, "сыч что я говорил?")).await;
     let user_prompt = llm2
@@ -922,6 +934,7 @@ async fn mk_ctx_skills(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>, admin: Opt
         rng: seeded_rng(),
         skills: sych_rs::skills::SkillCache::new(),
         texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
+live: sych_rs::sources::builtin_arc(),
     });
     (ctx, dir)
 }

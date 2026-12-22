@@ -97,6 +97,27 @@ pub struct Config {
     /// Allowlist доменов для картинок по URL (SSRF-политика §13.10); пусто = все,
     /// но приватные адреса запрещены всегда.
     pub search_domains_allow: String,
+    // ---- M5: живые данные и читалка (docs/06) ----
+    /// Lane живых данных включена (погода/курсы без LLM-гейта).
+    pub live_enabled: bool,
+    /// Читалка включена (скачивание страниц + выжимка ролью «читатель»).
+    pub reader_enabled: bool,
+    /// Город по умолчанию для «погода» без города (пусто — переспросим).
+    pub default_city: String,
+    /// Сколько верхних результатов читалка успевает прочесть на один ответ.
+    pub read_max_pages: usize,
+    /// Потолок скачиваемого HTML одной страницы, байт.
+    pub read_max_bytes: u64,
+    /// Таймаут одной страницы/одного API-вызова, сек.
+    pub read_timeout_s: u64,
+    /// Потолок извлечённого текста одной страницы, знаков.
+    pub read_max_chars: usize,
+    /// База геокодера Open-Meteo (без ключа).
+    pub geocode_base: String,
+    /// База прогнозов Open-Meteo (без ключа).
+    pub meteo_base: String,
+    /// Фид курсов ЦБ РФ (XML, windows-1251 — парсим только ASCII-поля).
+    pub cbr_url: String,
     /// База DDG html-выдачи; отдельный knob, чтобы приёмка §12.1 могла подменить
     /// её на битый URL и проверить фолбэк Wikipedia (и тесты гоняют на заглушке).
     pub search_ddg_base: String,
@@ -223,6 +244,19 @@ impl Config {
             buffer_size: get_parsed("SYCH_BUFFER_SIZE", 20usize, ">0")?,
             max_media_mb: get_parsed("SYCH_MAX_MEDIA_MB", 20u32, ">0")?,
             search_domains_allow: get_opt_str("SYCH_SEARCH_DOMAINS_ALLOW", ""),
+            live_enabled: get_opt_str("SYCH_LIVE_DATA", "1") != "0",
+            reader_enabled: get_opt_str("SYCH_READER", "1") != "0",
+            default_city: get_opt_str("SYCH_DEFAULT_CITY", "Москва"),
+            read_max_pages: get_parsed("SYCH_READER_MAX_PAGES", 3, "число")?,
+            read_max_bytes: get_parsed("SYCH_READER_MAX_BYTES", 600_000, "число")?,
+            read_timeout_s: get_parsed("SYCH_READER_TIMEOUT_S", 12, "число")?,
+            read_max_chars: get_parsed("SYCH_READER_MAX_CHARS", 6_000, "число")?,
+            geocode_base: get_opt_str(
+                "SYCH_GEOCODE_BASE",
+                "https://geocoding-api.open-meteo.com",
+            ),
+            meteo_base: get_opt_str("SYCH_METEO_BASE", "https://api.open-meteo.com"),
+            cbr_url: get_opt_str("SYCH_CBR_URL", "https://www.cbr.ru/scripts/XML_daily.asp"),
             search_ddg_base: get_opt_str("SYCH_SEARCH_DDG_BASE", "https://html.duckduckgo.com/html")
                 .trim_end_matches('/')
                 .to_string(),
@@ -267,6 +301,16 @@ impl Config {
             buffer_size: 20,
             max_media_mb: 20,
             search_domains_allow: String::new(),
+            live_enabled: true,
+            reader_enabled: true,
+            default_city: "Тестоградск".into(),
+            read_max_pages: 3,
+            read_max_bytes: 600_000,
+            read_timeout_s: 12,
+            read_max_chars: 6_000,
+            geocode_base: "https://geocoding-api.open-meteo.com".into(),
+            meteo_base: "https://api.open-meteo.com".into(),
+            cbr_url: "https://www.cbr.ru/scripts/XML_daily.asp".into(),
             search_ddg_base: "https://html.duckduckgo.com/html".into(),
             search_wiki_base: "https://ru.wikipedia.org".into(),
             reflex_every: 1,

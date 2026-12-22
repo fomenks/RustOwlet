@@ -49,6 +49,8 @@ pub enum Source {
     CacheStale,
     /// Цепочка не дала ничего — вызывающий честно скажет «не гуглится».
     Nothing,
+    /// M5: к выдаче добавлены выжимки прочитанных страниц (docs/06).
+    Reader,
 }
 
 impl Source {
@@ -57,13 +59,14 @@ impl Source {
             Source::Ddg => "ddg",
             Source::WikiSummary => "wiki_summary",
             Source::WikiSearch => "wiki_search",
+            Source::Reader => "reader",
             Source::CacheFresh => "cache",
             Source::CacheStale => "cache_stale",
             Source::Nothing => "none",
         }
     }
     fn is_live(self) -> bool {
-        matches!(self, Source::Ddg | Source::WikiSummary | Source::WikiSearch)
+        matches!(self, Source::Ddg | Source::WikiSummary | Source::WikiSearch | Source::Reader)
     }
 }
 
@@ -374,7 +377,9 @@ pub async fn search(http: &reqwest::Client, store: &Store, cfg: &Config, query: 
                 tracing::debug!(source = %source, age = now - ts, "поиск: свежий кэш");
                 return SearchOutcome {
                     hits,
-                    source: Source::CacheFresh,
+                    // M5: снимок, переложенный читалкой, помечен «reader» —
+                    // конвейер подставит честную шляпку «ПРОЧИТАННЫЕ СТРАНИЦЫ».
+                    source: if source == "reader" { Source::Reader } else { Source::CacheFresh },
                 };
             }
 

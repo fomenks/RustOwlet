@@ -283,6 +283,9 @@ enum StoreCmd {
         ack: oneshot::Sender<()>,
     },
     ToggleMute(MuteToggle, oneshot::Sender<bool>),
+    /// NOOP с ack: очередь писателя FIFO — ack означает, что все
+    /// предыдущие fire-and-forget команды уже исполнены (тесты/гарантии).
+    Flush(oneshot::Sender<()>),
     /// /reset: чистим ленту чата и обнуляем курсор/буфер «Архивариуса» (§4.2).
     ResetChat { chat_id: i64, ack: oneshot::Sender<()> },
     LogLlmCall(Box<LlmCallLog>),
@@ -748,6 +751,12 @@ impl Store {
         let _ = self.fire(cmd).await;
     }
 
+    /// Дождаться, пока писатель переварит всё отправленное до этого вызова
+    /// (очередь FIFO). Нужен тестам и редким «гарантированно записать» местам.
+    pub async fn flush(&self) -> Result<()> {
+        self.send(StoreCmd::Flush).await
+    }
+
     // ---------- «Архивариус» и профили (§8) ----------
 
     pub async fn dossier_state(&self, chat_id: i64) -> Result<DossierState> {
@@ -1191,6 +1200,12 @@ fn apply_cmd(
                 params![chat_id],
             )?;
             tracing::info!("/reset: чат {chat_id}, удалено сообщений: {n}");
+            done.push(Box::new(move || {
+                let _ = ack.send(());
+            }));
+        }
+        // NOOP: ack уходит после обработки всей предшествующей очереди (FIFO).
+        StoreCmd::Flush(ack) => {
             done.push(Box::new(move || {
                 let _ = ack.send(());
             }));
