@@ -36,6 +36,8 @@ pub enum Role {
     Reflex,
     ParseReminder,
     SearchGate,
+    /// M5 «читалка»: fact-выжимка из текста скачанных страниц (effort low).
+    Reader,
     /// Автор навыка (спека skills): выдаёт полный текст SKILL.md, effort medium.
     SkillsAuthor,
 }
@@ -53,6 +55,7 @@ impl Role {
             Role::Reflex => "reflex",
             Role::ParseReminder => "parse_reminder",
             Role::SearchGate => "search_gate",
+            Role::Reader => "reader",
             Role::SkillsAuthor => "skills_author",
         }
     }

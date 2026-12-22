@@ -45,6 +45,12 @@ pub struct Prompt {
     pub search_header: String,
     pub search_row: String,
     pub search_footer: String,
+    /// M5: шляпка блока живых данных (погода/курсы) — строки те же, search_row.
+    pub live_header: String,
+    /// M5: шляпка блока выжимок прочитанных страниц (читалка).
+    pub reader_header: String,
+    /// M5: промпт роли «читатель» — fact-выжимка из текстов страниц.
+    pub reader: String,
     pub links_prefix: String,
     pub links_sep: String,
     pub link_tpl: String,
@@ -114,6 +120,8 @@ pub struct Chat {
     pub reminder_essence: String,
     pub reminder_confirm: String,
     pub reminder_deliver: String,
+    /// M5: «погода без города и без SYCH_DEFAULT_CITY» — встречный вопрос.
+    pub live_ask_city: String,
     pub stats_empty: String,
     pub stats_header: String,
     pub stats_row: String,
@@ -294,6 +302,7 @@ mod tests {
         ("prompt", &[
             "system", "main_chat", "mode_answer", "mode_spont", "reply_context", "should_answer",
             "search_gate", "search_header", "search_row", "search_footer", "links_prefix", "links_sep",
+            "live_header", "reader_header", "reader",
             "link_tpl", "dossier_tpl", "dossier_no_facts", "status_enemy", "status_cold", "status_bro",
             "reflex", "archive", "profile_description", "reaction", "flavor", "parse_reminder",
             "no_context", "json_suffix", "warmup_ping", "known_empty", "spec_instruction"]),
@@ -306,7 +315,7 @@ mod tests {
             "version_line", "restart_reloading", "restart_no_systemd", "restart_empty", "restart_spawn",
             "restart_nostart", "restart_refused", "mute_on", "mute_off", "reset_done", "help_guide",
             "media_too_big", "media_bad_format", "media_unreadable", "reminder_essence",
-            "reminder_confirm", "reminder_deliver", "stats_empty", "stats_header", "stats_row",
+            "reminder_confirm", "reminder_deliver", "live_ask_city", "stats_empty", "stats_header", "stats_row",
             "stats_fail", "stats_tokens", "stats_total", "goodbye_admin_left", "goodbyes",
             "dm_refusal",
             "dm_sender", "dm_no_username", "dm_file", "dm_text", "dm_report", "alert_new",

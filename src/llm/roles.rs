@@ -19,6 +19,8 @@ const MAX_TOKENS_GROUNDED: u32 = 1200;
 const MAX_TOKENS_VIDEO: u32 = 1500;
 const MAX_TOKENS_GATE: u32 = 700;
 const MAX_TOKENS_JSON: u32 = 800;
+/// M5: ставка роли «читатель» (docs/06, специка E).
+const MAX_TOKENS_READER: u32 = 900;
 /// Потолок после удвоения при finish_reason=length (§6.3).
 const MAX_TOKENS_CEILING: u32 = 3000;
 /// Автор навыка (спека skills): SKILL.md ≤12 KiB, с запасом хватает 1600.
@@ -435,6 +437,60 @@ pub async fn reaction(llm: &Arc<dyn Llm>, pr: &crate::texts::Prompt, context: &s
     };
     let outcome = llm.clone().ask(req).await.ok()?;
     pick_allowed_emoji(&outcome.text)
+}
+
+/// M5 «читатель» (docs/06): fact-выжимка из скачанных страниц. Ставка —
+/// reasoning_effort low (спека E: здесь жуём большой текст, effort оправдан;
+/// answer всё равно перескажет в характере), 900 токенов. finish_reason=length
+/// при пустом content — один повтор с ×2 до потолка (правило §6.3, как answer).
+/// Провал — None: конвейер деградирует на сниппеты (текущее поведение M2).
+pub async fn reader(
+    llm: &Arc<dyn Llm>,
+    pr: &crate::texts::Prompt,
+    question: &str,
+    pages: &str,
+    chat_id: i64,
+) -> Option<String> {
+    let base = ChatRequest {
+        role: Role::Reader,
+        system: None,
+        user: prompts::reader(pr, question, pages),
+        parts: Vec::new(),
+        max_tokens: MAX_TOKENS_READER,
+        effort: Effort::Low,
+        temperature: Some(0.2),
+        json_mode: false,
+        chat_id: Some(chat_id),
+    };
+    for attempt in 0..2u32 {
+        let req = if attempt == 0 {
+            base.clone()
+        } else {
+            ChatRequest {
+                max_tokens: (MAX_TOKENS_READER * 2).min(MAX_TOKENS_CEILING),
+                ..base.clone()
+            }
+        };
+        match llm.clone().ask(req).await {
+            Ok(o) => {
+                let text = o.text.trim().to_string();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+                if o.finish_reason.as_deref() == Some("length") && attempt == 0 {
+                    tracing::warn!("читатель: finish_reason=length — повтор с max_tokens ×2");
+                    continue;
+                }
+                tracing::debug!("читатель: пустой ответ — деградация на сниппеты");
+                return None;
+            }
+            Err(e) => {
+                tracing::warn!(attempt, "читатель: вызов упал ({e}) — деградация на сниппеты");
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Flavor-фраза для монетки/числа/«кто из нас» (A.9). Провал — голое значение

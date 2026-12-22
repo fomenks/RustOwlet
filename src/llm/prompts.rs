@@ -88,7 +88,13 @@ pub fn search_gate(pr: &Prompt, user_message: &str) -> String {
 /// Блок результатов поиска для вставки в main_chat (§7.3, адаптация
 /// grounding-формата Сыча: факты приходят снаружи, правила — не палиться).
 pub fn search_block(pr: &Prompt, hits: &[(String, String, String)]) -> String {
-    let mut s = pr.search_header.clone();
+    block_with(pr, &pr.search_header, hits)
+}
+
+/// M5: блок с произвольной шляпкой (живые данные / читалка) — строки и правила
+/// общие, отличается только заголовок: модель одинаково «переваривает» любой.
+pub fn block_with(pr: &Prompt, header: &str, hits: &[(String, String, String)]) -> String {
+    let mut s = header.to_string();
     for (i, (title, snippet, url)) in hits.iter().enumerate() {
         s.push_str(&render(
             &pr.search_row,
@@ -97,6 +103,21 @@ pub fn search_block(pr: &Prompt, hits: &[(String, String, String)]) -> String {
     }
     s.push_str(&pr.search_footer);
     s
+}
+
+/// M5: блок живых данных (погода/курсы — API-lane).
+pub fn live_block(pr: &Prompt, hits: &[(String, String, String)]) -> String {
+    block_with(pr, &pr.live_header, hits)
+}
+
+/// M5: блок выжимок прочитанных страниц (читалка).
+pub fn reader_block(pr: &Prompt, hits: &[(String, String, String)]) -> String {
+    block_with(pr, &pr.reader_header, hits)
+}
+
+/// M5: промпт роли «читатель» — fact-выжимка из скачанных текстов.
+pub fn reader(pr: &Prompt, question: &str, pages: &str) -> String {
+    render(&pr.reader, &[("question", question), ("pages", pages)])
 }
 
 /// Строка источников после ответа — порт ai.js:290-304 («Нашел тут: …», ≤3).
