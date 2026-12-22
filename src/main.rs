@@ -195,6 +195,7 @@ async fn run_bot() -> anyhow::Result<()> {
         rng: std::sync::Arc::new(std::sync::Mutex::new(rand_rng_seed())),
         skills: skills_cache,
         texts: texts_cache,
+        live: sych_rs::sources::builtin_arc(),
     });
 
     // Фоновый «Архивариус» (M2, §8.1): тикер 60 с, батчи по 20 сообщений.

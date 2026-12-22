@@ -18,6 +18,7 @@ use crate::persona;
 use crate::reminders;
 use crate::search;
 use crate::skills;
+use crate::sources;
 use crate::stats;
 use crate::store::{Ingested, Store};
 use crate::texts;
@@ -43,6 +44,9 @@ pub struct Ctx {
     /// Все статические тексты/промпты из config/texts.toml (перенос — §3.30):
     /// кэш с hot-reload, на каждой сборке ответа отдаёт актуальную версию.
     pub texts: Arc<texts::TextCache>,
+    /// M5: реестр живых источников (погода/курсы). В тестах подменяется
+    /// заглушкой — конвейер проверяется без сети.
+    pub live: Arc<Vec<Arc<dyn sources::LiveSource>>>,
 }
 
 impl Ctx {
@@ -458,20 +462,100 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         }
     }
 
+    // [21.65] M5 API-lane «живые данные» (docs/06): погода/курсы — паттерн-детект,
+    // 1 сетевой вызов + 1 LLM-реплика, БЕЗ search_gate: интент детерминированный,
+    // платить reasoning-моделью за «да, это поиск» — расточительство (обоснование
+    // маршрутизации — docs/03 §3.32).
+    let mut live_facts: Option<Vec<(String, String, String)>> = None;
+    if is_direct && !has_media && parts.is_empty() && prompt_text.chars().count() > 3 && ctx.cfg.live_enabled {
+        let lower = prompt_text.to_lowercase();
+        let cx = crate::sources::LookupCtx {
+            http: &ctx.http,
+            store: &ctx.store,
+            cfg: &ctx.cfg,
+            lower: &lower,
+        };
+        match crate::sources::lookup_live(&ctx.live, cx).await {
+            crate::sources::LiveOutcome::Facts { source, triples } => {
+                tracing::info!(source, count = triples.len(), "живые данные инжектированы");
+                live_facts = Some(triples);
+            }
+            crate::sources::LiveOutcome::Ask => {
+                return finish_one_shot(
+                    ctx,
+                    &topic_key,
+                    chat_id,
+                    thread,
+                    message_id,
+                    tx.chat.live_ask_city.clone(),
+                    typing,
+                )
+                .await;
+            }
+            crate::sources::LiveOutcome::Nothing => {}
+        }
+    }
+
     // [21.7] Поиск (M2, §7.1): отдельный дешёвый гейт перед answer(); треп,
     // медиа и спонтанные вмешательства не гуглятся (дешевле молчать, чем штормить).
+    // M5: сверху — API-lane (её блок заменяет поисковый), внутри — читалка.
     let mut hits: Vec<search::Hit> = Vec::new();
     let mut search_block = String::new();
-    if is_direct && !has_media && parts.is_empty() && prompt_text.chars().count() > 3
+    if let Some(triples) = live_facts {
+        budget = AnswerBudget::Grounded;
+        search_block = crate::llm::prompts::live_block(&tx.prompt, &triples);
+    } else if is_direct && !has_media && parts.is_empty() && prompt_text.chars().count() > 3
         && roles::search_gate(&ctx.llm, &tx.prompt, &prompt_text, Some(chat_id)).await {
             let out = search::search(&ctx.http, &ctx.store, &ctx.cfg, &prompt_text).await;
             if out.is_empty() {
                 tracing::info!("поиск не дал результатов — отвечаю по своим знаниям");
             } else {
-                let source = out.source;
+                let mut source = out.source;
                 hits = out.hits;
+                // M5 читалка: живую выдачу дочитываем top-N страницами (кэш
+                // свежести уже отработал — сюда приходит только живая выдача).
+                if ctx.cfg.reader_enabled
+                    && matches!(
+                        source,
+                        search::Source::Ddg | search::Source::WikiSummary | search::Source::WikiSearch
+                    )
+                {
+                    let read = crate::reader::enrich(
+                        &ctx.cfg,
+                        &ctx.store,
+                        &ctx.llm,
+                        &tx.prompt,
+                        hits.clone(),
+                        &prompt_text,
+                        chat_id,
+                    )
+                    .await;
+                    if read.enriched() {
+                        hits = read.hits;
+                        source = search::Source::Reader;
+                        // Перекладываем снимок под ключом вопроса: повторный
+                        // вопрос вернёт выжимку без сети и без LLM (спека D).
+                        ctx.store
+                            .search_cache_put(
+                                &search::cache_key(&prompt_text),
+                                &serde_json::to_string(&hits).unwrap_or_default(),
+                                "reader",
+                                chrono::Utc::now().timestamp(),
+                            )
+                            .await;
+                        tracing::info!(
+                            live = read.read_live,
+                            cached = read.cached,
+                            "читалка: выжимка инжектирована"
+                        );
+                    }
+                }
                 budget = AnswerBudget::Grounded;
-                search_block = crate::llm::prompts::search_block(&tx.prompt, &hit_triples(&hits));
+                search_block = if matches!(source, search::Source::Reader) {
+                    crate::llm::prompts::reader_block(&tx.prompt, &hit_triples(&hits))
+                } else {
+                    crate::llm::prompts::search_block(&tx.prompt, &hit_triples(&hits))
+                };
                 tracing::info!(count = hits.len(), source = source.as_str(), "поиск инжектирован");
             }
         }

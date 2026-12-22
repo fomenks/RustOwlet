@@ -356,6 +356,7 @@ mod tests {
             rng: Arc::new(Mutex::new(rand::rngs::StdRng::seed_from_u64(1))),
             skills: crate::skills::SkillCache::new(),
             texts: Arc::new(crate::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
+live: crate::sources::builtin_arc(),
         })
     }
 

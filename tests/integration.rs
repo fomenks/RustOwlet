@@ -1148,3 +1148,129 @@ fn texts_hot_edit_changes_prompt_without_restart() {
     assert_eq!(kept, after, "битый hot-edit обязан оставить последнюю хорошую версию");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ============================ M5: живые данные и читалка ============================
+
+/// Заглушка живого источника: конвейер проверяется без сети.
+struct StubLive {
+    hits_word: &'static str,
+    triples: Vec<(String, String, String)>,
+    ask: bool,
+}
+
+impl sych_rs::sources::LiveSource for StubLive {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+    fn detect(&self, lower: &str) -> bool {
+        lower.contains(self.hits_word)
+    }
+    fn lookup<'a>(
+        &'a self,
+        _cx: sych_rs::sources::LookupCtx<'a>,
+    ) -> sych_rs::sources::LookupFuture<'a> {
+        Box::pin(async move {
+            if self.ask {
+                return Err(sych_rs::sources::LiveMiss::Ask);
+            }
+            Ok(sych_rs::sources::LiveFacts { triples: self.triples.clone() })
+        })
+    }
+}
+
+/// API-lane: «сыч какая погода в сочи» — блок ЖИВЫЕ ДАННЫЕ в промпте,
+/// search_gate НЕ дёргается (экономия reasoning-вызова), ответ из фактов.
+#[tokio::test]
+async fn m5_live_lane_grounds_answer_without_gate() {
+    let llm = MockLlm::new(&[("answer", &["+2, переменно, зонт не нужен."])]);
+    let tg = MockTg::new();
+    let mut ctx = mk_ctx("m5-live-weather", 0.0, llm.clone(), tg.clone()).await;
+    std::sync::Arc::get_mut(&mut ctx).unwrap().live = std::sync::Arc::new(vec![std::sync::Arc::new(StubLive {
+        hits_word: "погода",
+        ask: false,
+        triples: vec![(
+            "Погода: Сочи — по данным Open-Meteo".into(),
+            "Сейчас: +2.8°C (ощущается 0.2), пасмурно".into(),
+            "https://open-meteo.com/".into(),
+        )],
+    })]);
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч какая погода в сочи")).await;
+
+    assert_eq!(llm.count_asked("search_gate"), 0, "API-lane платит нулём гейтов");
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться");
+    assert!(asked.user.contains("=== ЖИВЫЕ ДАННЫЕ"), "шляпка живых данных в промпте");
+    assert!(asked.user.contains("+2.8°C"), "факты доехали до модели");
+    assert!(tg.texts()[0].contains("+2"), "ответ отправлен: {:?}", tg.texts());
+    ctx.store.shutdown().await;
+}
+
+/// Погода без города (заглушка просит город) — встречный вопрос в характере,
+/// LLM не зовём вообще.
+#[tokio::test]
+async fn m5_live_ask_city_asks_in_character() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let mut ctx = mk_ctx("m5-live-ask", 0.0, llm.clone(), tg.clone()).await;
+    std::sync::Arc::get_mut(&mut ctx).unwrap().live = std::sync::Arc::new(vec![std::sync::Arc::new(StubLive {
+        hits_word: "погода",
+        ask: true,
+        triples: vec![],
+    })]);
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч погода")).await;
+
+    assert_eq!(llm.asked_requests().len(), 0, "вопрос в характере — без LLM");
+    assert!(
+        tg.texts()[0].contains("город") || tg.texts()[0].contains("Город"),
+        "встречный вопрос: {:?}",
+        tg.texts()
+    );
+    ctx.store.shutdown().await;
+}
+
+/// Спека D: повторный вопрос с готовой читалкой в кэше — без сети и без
+/// роли «читатель»: шляпка «ПРОЧИТАННЫЕ СТРАНИЦЫ», 📖-выжимка в промпте.
+#[tokio::test]
+async fn m5_reader_cache_serves_without_network_or_llm() {
+    let llm = MockLlm::new(&[
+        ("search_gate", &["YES"]),
+        ("answer", &["Мурчат muscles гортани, 26–60 Гц."]),
+    ]);
+    let tg = MockTg::new();
+    let ctx = mk_ctx("m5-reader-cache", 0.0, llm.clone(), tg.clone()).await;
+    // Снимок, каким его оставляет конвейер после обогащения (source=reader).
+    let hits = serde_json::json!([
+        {
+            "title": "Мурлыкание — Википедия + ещё 1",
+            "url": "https://ru.wikipedia.org/wiki/Мурлыкание",
+            "snippet": "- Частота 26–60 Гц, до 140 циклов/с\n- Обзор 2025: самовосстановление тканей"
+        }
+    ]);
+    ctx.store
+        .search_cache_put(
+            &sych_rs::search::cache_key("сыч нагугли почему кошки мурчат"),
+            &hits.to_string(),
+            "reader",
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+    ctx.store.flush().await.unwrap();
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч нагугли почему кошки мурчат")).await;
+
+    assert_eq!(llm.count_asked("reader"), 0, "кэш — читатель не зовётся");
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться");
+    assert!(asked.user.contains("=== ПРОЧИТАННЫЕ СТРАНИЦЫ"), "шляпка читалки");
+    assert!(asked.user.contains("26–60 Гц"), "выжимка в промпте");
+    assert!(tg.texts()[0].contains("26"), "ответ: {:?}", tg.texts());
+    ctx.store.shutdown().await;
+}
