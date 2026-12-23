@@ -1816,3 +1816,197 @@ async fn net_find_honest_message_when_all_sources_dead() {
     ctx.store.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// Регресс узости триггера боевого каталога: «найди в интернете что такое RSX» —
+/// вопрос, а не запрос файла; на весь снимок каталога репо matched() обязан быть
+/// пуст (проверяются все навыки разом, не один net-find). Положительный контроль
+/// тем же снимком: боевой запрос «найди картинку кота» ловится.
+#[test]
+fn net_find_trigger_ignores_informational_questions() {
+    let snap = sych_rs::skills::scan(std::path::Path::new("skills"));
+    assert!(snap.skills.iter().any(|s| s.name == "net-find"), "боевой каталог обязан содержать net-find");
+    for q in ["найди в интернете что такое RSX", "сыч найди в интернете что такое RSX"] {
+        let hits: Vec<&str> =
+            sych_rs::skills::matched(&snap, q, false).iter().map(|s| s.name.as_str()).collect();
+        assert!(hits.is_empty(), "вопрос — не запрос файла, ловить нечего: {q} → {hits:?}");
+    }
+    let hits: Vec<&str> =
+        sych_rs::skills::matched(&snap, "сыч найди картинку кота в интернете", false)
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+    assert!(hits.contains(&"net-find"), "боевой запрос обязан ловиться net-find: {hits:?}");
+}
+
+// ============ Живая приёмка net-find (--ignored): боевой net + ЛС админа ============
+//
+// Паттерн live_media.rs: секреты из `.env`, пин IPv4 из net.rs, доставка боевым
+// send_media_retry. Отличие: файл берётся не из фикстур, а проходит весь конвейер
+// с боевыми источниками (DDG-first → фолбэк на Викисклад), и байты, приехавшие в
+// MockTg, уходят админу ровно одним файлом. Прогон:
+// ```text
+// set -a; . ./.env; set +a
+// cargo test --test integration -- --ignored live_net_find --nocapture
+// ```
+// id доставленного сообщения — в info-логе «…message_id=…» (ровно ОДИН, не спамим).
+
+/// Магик скачанного файла — человекочитаемый mime для протокола приёмки
+/// (тот же досмотр, что у attach-модуля: sniff_magic).
+fn live_photo_mime(bytes: &[u8]) -> Option<&'static str> {
+    use sych_rs::attach::Sniff;
+    match sych_rs::attach::sniff_magic(bytes) {
+        Some(Sniff::Png) => Some("image/png"),
+        Some(Sniff::Jpeg) => Some("image/jpeg"),
+        Some(Sniff::Gif) => Some("image/gif"),
+        Some(Sniff::Webp) => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Один прогон боевого net-find через весь конвейер: DDG-база аргументом
+/// (боевая или заведомо мёртвая для проверки фолбэка), Commons — дефолт.
+/// Ok — находка (источник из stdout навыка, имя, байты); Err — причина
+/// отсутствия файла: Commons транзитно отвечает cirrussearch-too-busy
+/// (HTTP 200 + error-JSON), навык честно печатает «ничего не нашлось» —
+/// это повод для повтора, а не провал навыка (замер 23.12.2026).
+async fn live_net_find_attempt(tag: &str, ddg_base: &str) -> Result<(String, String, Vec<u8>), String> {
+    let llm = MockLlm::new(&[("answer", &["Держи, любуйся."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned(tag, llm.clone(), tg.clone(), |cfg| {
+        cfg.find_ddg_base = ddg_base.to_string();
+        cfg.find_base = sych_rs::config::DEFAULT_FIND_BASE.into();
+        // Боевая цепочка DDG(5+5 с) + Commons(8 с) + скачка(10 с) в дефолтные
+        // 10 с не влезает — живой прогон с запасом (docs/06 советует >=25).
+        cfg.skill_exec_timeout = 45;
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку кота")).await;
+
+    let sec = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться")
+        .user
+        .split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===")
+        .nth(1)
+        .expect("секция выполнения: триггер обязан ловить «сыч найди картинку кота»")
+        .to_string();
+    let media = tg.media();
+    let outcome = if media.is_empty() {
+        let line = sec.lines().find(|l| l.contains("ничего не нашлось")).unwrap_or("");
+        if !line.is_empty() {
+            Err(format!("пустая выдача: {line}"))
+        } else if tg.texts().iter().any(|t| t.contains('🚫')) {
+            Err("файл не прошёл досмотр attach (размер/тип) — повтор может помочь, выдача меняется".into())
+        } else {
+            Err(format!("медиа нет, а честной строки в секции тоже нет; хвост секции: {:?}", sec.chars().rev().take(160).collect::<String>()))
+        }
+    } else {
+        assert_eq!(media.len(), 1, "net-find обязан приложить ровно один файл: {media:?}");
+        assert_eq!(media[0].kind, MediaKind::Photo, "картинка обязана ехать фотоаттачем");
+        let src = if sec.contains("взял с DDG") {
+            "DDG"
+        } else if sec.contains("взял с Викисклад") {
+            "Commons"
+        } else {
+            panic!("в отчёте навыка нет строки «взял с …» приехавшего файла: {sec}");
+        };
+        Ok((src.to_string(), media[0].name.clone().unwrap_or_default(), media[0].bytes.clone()))
+    };
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    outcome
+}
+
+/// Повтороустойчивая обёртка: транзитный cirrussearch-too-busy боевого Commons
+/// лечится паузой; три прогона без файла — красный тест с последней причиной.
+async fn live_net_find_expect(tag: &str, ddg_base: &str) -> (String, String, Vec<u8>) {
+    let mut last = String::from("ни одной попытки не случилось");
+    for attempt in 1..=3 {
+        match live_net_find_attempt(tag, ddg_base).await {
+            Ok((src, name, bytes)) => {
+                let mime = live_photo_mime(&bytes).unwrap_or("?");
+                println!("[{tag}] попытка {attempt}: источник={src} файл={name} mime={mime} размер={} байт", bytes.len());
+                return (src, name, bytes);
+            }
+            Err(reason) => {
+                println!("[{tag}] попытка {attempt}: {reason} — повтор через 3 с");
+                last = reason;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    }
+    panic!("[{tag}] за 3 прогона конвейер ни разу не принёс файл; последняя причина: {last}");
+}
+
+/// Живая приёмка net-find (тип live_net_find): 1) боевой DDG-first — с
+/// боевого IP этой машины DDG закрыт антиботом (202/403, замер 23.12.2026),
+/// приёмкой считается файл, приехавший через Commons-фолбэк, источник
+/// фиксируется по stdout навыка; 2) принудительный фолбэк при мёртвом
+/// SYCH_DDG_BASE=http://127.0.0.1:1; 3) боевая доставка скачанного файла
+/// в ЛС админа ровно ОДНИМ файлом (id — в info-логе).
+#[tokio::test]
+#[ignore = "боевая сеть + реальная отправка в ЛС админа: set -a; . ./.env; set +a; cargo test --test integration -- --ignored live_net_find --nocapture"]
+async fn live_net_find_finds_kot_and_delivers_photo_to_admin() {
+    // Логи теста — в stdout: по «message_id=…» из info-строк пишется протокол.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+
+    // 1) Боевой прогон: DDG-first по умолчанию; источник — по отчёту навыка.
+    let (src1, name1, bytes1) =
+        live_net_find_expect("live-nd-first", sych_rs::config::DEFAULT_FIND_DDG_BASE).await;
+    let mime1 = live_photo_mime(&bytes1).expect("байты обязаны читаться как картинка (магик attach)");
+    println!("[DDG-first] ИТОГ: источник={src1} файл={name1} mime={mime1} размер={} байт", bytes1.len());
+
+    // 2) Принудительный фолбэк: DDG заведомо мёртв — навык обязан уехать на
+    //    Викисклад и тоже принести файл.
+    let (src2, name2, bytes2) = live_net_find_expect("live-nd-deadddg", "http://127.0.0.1:1").await;
+    assert_eq!(src2, "Commons", "при мёртвом DDG источник обязан быть Викисклад");
+    let mime2 = live_photo_mime(&bytes2).expect("фолбэк обязан дать валидную картинку (магик attach)");
+    println!("[мёртвый DDG] ИТОГ: источник={src2} файл={name2} mime={mime2} размер={} байт", bytes2.len());
+
+    // 3) Боевая доставка: ровно ОДИН файл в ЛС админа — тем же кодом, что
+    //    идёт боевой ответ (паттерн live_media.rs: пин IPv4 + send_media_retry).
+    use sych_rs::tg::{send_media_retry, TgSenderImpl};
+    use teloxide::Bot;
+    let _ = dotenvy::dotenv();
+    let cfg = Config::from_env().expect(".env должен быть загружен: set -a; . ./.env; set +a");
+    let admin = cfg.admin_user_id.expect("ADMIN_USER_ID из .env обязателен для live-приёмки");
+    let pins = sych_rs::net::parse_pins(&cfg.ip_pins).expect("разобрать SYCH_IP_PINS");
+    let http = sych_rs::net::build_client(&pins).expect("построить HTTP-клиент");
+    let sender: Arc<dyn sych_rs::tg::TgSender> =
+        Arc::new(TgSenderImpl { bot: Bot::with_client(cfg.telegram_token.clone(), http) });
+    // Метка партии — текстом: её id возвращает send(), она граница прогона.
+    let marker = sender
+        .clone()
+        .send(OutMsg {
+            chat_id: admin,
+            thread: None,
+            reply_to: None,
+            text: format!(
+                "🧪 live-приёмка net-find: ниже ОДИН файл, проехавший конвейер (источник {src1}, {mime1}, {} байт)",
+                bytes1.len()
+            ),
+            markdown: false,
+        })
+        .await
+        .expect("метка обязана уйти")
+        .expect("Bot API возвращает id метки");
+    send_media_retry(
+        &sender,
+        OutMedia {
+            chat_id: admin,
+            thread: None,
+            reply_to: Some(marker),
+            bytes: bytes1,
+            kind: MediaKind::Photo,
+            caption: Some(format!("🧪 net-find: {name1} ({src1})")),
+            name: Some(name1),
+        },
+    )
+    .await
+    .expect("фото обязано доставиться в ЛС админа");
+    println!("доставлено ровно одно медиа в ЛС {admin}: метка message_id={marker}, id файла — в info-логе «message_id=…» выше");
+}
