@@ -20,6 +20,7 @@ use crate::texts::{render, Skills, Texts};
 
 use fancy_regex::Regex as FancyRegex;
 
+use crate::attach;
 use crate::config::Config;
 use crate::llm::{roles, Llm};
 
@@ -474,6 +475,21 @@ struct ExecOut {
     timed_out: bool,
 }
 
+/// Медиа-улов с исполнения навыков (контракт ATTACH): допущенные файлы и
+/// отклонённые маркеры — наружу через [`Injection`].
+#[derive(Default)]
+pub struct ExecAttach {
+    pub media: Vec<attach::Attachment>,
+    pub rejected: Vec<attach::Rejected>,
+}
+
+/// Результат сборки блока «=== НАВЫКИ ===»: текст в промпт + аттачи этого хода.
+pub struct Injection {
+    pub block: String,
+    pub media: Vec<attach::Attachment>,
+    pub rejected: Vec<attach::Rejected>,
+}
+
 /// Вытаскивает из тела bash-fence блоки по порядку, до MAX_EXEC_BLOCKS: лишний
 /// не исполняется (warn). Fence других языков (sql, text…) — документация,
 /// игнорируется: команды — только bash, и только у навыков с exec: true.
@@ -517,18 +533,32 @@ fn cut_str(s: &str, max: usize) -> String {
 }
 
 /// Исполнить bash-блоки навыка (только exec:true), по совпадению триггера —
-/// там же, где рендерится блок «=== НАВЫКИ ===».
-async fn run_blocks(root: &Path, sk: &Skill, timeout_secs: u64) -> Vec<ExecOut> {
+/// там же, где рендерится блок «=== НАВЫКИ ===». `inbox` — путь свежего
+/// входящего файла (SYCH_INBOX_FILE), если он есть у этого хода.
+async fn run_blocks(
+    cfg: &Config,
+    sk: &Skill,
+    timeout_secs: u64,
+    inbox: Option<&Path>,
+) -> Vec<ExecOut> {
     let mut out = Vec::new();
     for block in bash_blocks(&sk.body) {
-        out.push(run_one(root, sk, &block, timeout_secs).await);
+        out.push(run_one(cfg, sk, &block, timeout_secs, inbox).await);
     }
     out
 }
 
 /// /bin/bash -c с kill_on_drop и таймаутом; cwd — корень каталога навыков,
-/// env — только PATH/HOME (env_clear: секреты .env в команды не текут).
-async fn run_one(root: &Path, sk: &Skill, block: &str, timeout_secs: u64) -> ExecOut {
+/// env — только PATH/HOME (env_clear: секреты .env в команды не текут) плюс
+/// песочница контракта ATTACH: SYCH_OUT_DIR (каталог вывода, создаётся) и
+/// SYCH_INBOX_FILE (свежий входящий файл, если есть у хода).
+async fn run_one(
+    cfg: &Config,
+    sk: &Skill,
+    block: &str,
+    timeout_secs: u64,
+    inbox: Option<&Path>,
+) -> ExecOut {
     let first_line: String =
         block.lines().next().unwrap_or("").trim().chars().take(120).collect();
     let base = ExecOut {
@@ -541,11 +571,26 @@ async fn run_one(root: &Path, sk: &Skill, block: &str, timeout_secs: u64) -> Exe
     let mut cmd = tokio::process::Command::new("/bin/bash");
     cmd.arg("-c")
         .arg(block)
-        .current_dir(root)
+        .current_dir(&cfg.skills_path)
         .env_clear()
         .env("PATH", EXEC_PATH)
-        .env("HOME", std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
-        // tokio (в отличие от std::output()) сам pipe не ставит — без этого
+        .env("HOME", std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    // media-out: навык пишет исходящие файлы в SYCH_OUT_DIR (он же allowlist-
+    // корень attach); относительные пути бессмысленны — cwd тут не cwd бота,
+    // поэтому отдаём канонический абсолютный путь.
+    let out_dir = attach::media_out_dir(cfg);
+    match std::fs::create_dir_all(&out_dir).and_then(|()| std::fs::canonicalize(&out_dir)) {
+        Ok(dir) => {
+            cmd.env("SYCH_OUT_DIR", dir);
+        }
+        Err(e) => {
+            tracing::warn!("exec «{}»: SYCH_OUT_DIR не подготовлен: {e}", sk.name);
+        }
+    }
+    if let Some(f) = inbox.filter(|p| p.is_file()) {
+        cmd.env("SYCH_INBOX_FILE", f);
+    }
+    cmd // tokio (в отличие от std::output()) сам pipe не ставит — без этого
         // вывод уйдёт нам же в stdout, а не в карман Output.
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -585,19 +630,30 @@ async fn run_one(root: &Path, sk: &Skill, block: &str, timeout_secs: u64) -> Exe
 
 /// Секция «=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===» для навыка; пусто — если навык не
 /// exec, блоков нет или глобальный выключатель SYCH_SKILL_EXEC=false (warn раз).
-async fn exec_section(cfg: &Config, sk: &Skill, k: &Skills) -> String {
+/// Контракт ATTACH: маркеры `[[ATTACH:]]` из stdout — недоверенные, вырезаются
+/// всегда; под SYCH_MEDIA_OUT файлы проходят досмотр attach-модулем, в блок
+/// ложится строка «📎 k файл(ов) будут приложены», аттачи возвращаются наружу.
+async fn exec_section(
+    cfg: &Config,
+    sk: &Skill,
+    k: &Skills,
+    inbox: Option<&Path>,
+) -> (String, ExecAttach) {
     if !sk.exec || bash_blocks(&sk.body).is_empty() {
-        return String::new();
+        return (String::new(), ExecAttach::default());
     }
     if !cfg.skill_exec {
         static OFF_WARNED: AtomicBool = AtomicBool::new(false);
         if !OFF_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!("SYCH_SKILL_EXEC=false — bash-блоки навыков не исполняются");
         }
-        return String::new();
+        return (String::new(), ExecAttach::default());
     }
-    let results = run_blocks(&cfg.skills_path, sk, cfg.skill_exec_timeout).await;
+    let results = run_blocks(cfg, sk, cfg.skill_exec_timeout, inbox).await;
+    let roots = if cfg.media_out { attach::media_roots(cfg) } else { Vec::new() };
+    let limits = attach::MediaLimits::from_cfg(cfg);
     let mut s = k.exec_header.clone();
+    let mut acc = ExecAttach::default();
     for r in results {
         s.push_str(&render(&k.exec_bash, &[("cmd", &r.first_line)]));
         if r.timed_out {
@@ -608,8 +664,18 @@ async fn exec_section(cfg: &Config, sk: &Skill, k: &Skills) -> String {
             s.push_str(&k.exec_none);
         }
         if !r.stdout.is_empty() {
-            s.push_str(r.stdout.trim_end());
-            s.push('\n');
+            let clean = if cfg.media_out {
+                let ex = attach::extract(&r.stdout, &roots, limits);
+                attach::cap_add(&mut acc.media, &mut acc.rejected, ex.media);
+                acc.rejected.extend(ex.rejected);
+                ex.text
+            } else {
+                attach::strip_markers(&r.stdout)
+            };
+            if !clean.is_empty() {
+                s.push_str(clean.trim_end());
+                s.push('\n');
+            }
         }
         if !r.stderr.is_empty() {
             s.push_str(&k.exec_stderr);
@@ -617,17 +683,27 @@ async fn exec_section(cfg: &Config, sk: &Skill, k: &Skills) -> String {
             s.push('\n');
         }
     }
-    s
+    if !acc.media.is_empty() {
+        s.push_str(&render(&k.exec_attach_note, &[("count", &acc.media.len().to_string())]));
+    }
+    (s, acc)
 }
 
 /// Тела совпавших навыков в бюджете 12 KiB (тело+refs+результаты выполнения):
 /// лишний навык выбрасывается целый, лишний exec-секция — тоже целиком; если
 /// и первый навык не влезает — тело режется по границе остатка бюджета.
-async fn injected_bodies(cfg: &Config, hits: &[&Skill], k: &Skills) -> String {
+/// Аттачи выпавшего навыка наружу не идут: аттач без контекста — обещание вникуда.
+async fn injected_bodies(
+    cfg: &Config,
+    hits: &[&Skill],
+    k: &Skills,
+    inbox: Option<&Path>,
+) -> (String, ExecAttach) {
     let mut out = String::new();
+    let mut acc = ExecAttach::default();
     let mut budget = MAX_INJECT_BYTES;
     for sk in hits {
-        let exec = exec_section(cfg, sk, k).await;
+        let (exec, att) = exec_section(cfg, sk, k, inbox).await;
         let need = skill_content_bytes(sk, k) + exec.len();
         if need <= budget {
             push_full(&mut out, sk, k);
@@ -643,27 +719,48 @@ async fn injected_bodies(cfg: &Config, hits: &[&Skill], k: &Skills) -> String {
                 out.push_str(&exec);
             }
             budget = 0;
-        } // иначе — целый навык за борт (обрезка целыми навыками)
+            if !exec_keep {
+                continue; // секция за бортом — её файлы тоже
+            }
+        } else {
+            continue; // целый навык за борт (обрезка целыми навыками)
+        }
+        attach::cap_add(&mut acc.media, &mut acc.rejected, att.media);
+        acc.rejected.extend(att.rejected);
     }
-    out
+    (out, acc)
 }
 
-/// Блок «=== НАВЫКИ ===» для main_chat. Пусто (или не видно ничего) — пустая
-/// строка: блока в промпте не будет. Совпадений нет — только индекс.
-/// Совпавшие exec-навыки исполняются здесь же (до сборки ответа).
-pub async fn injection_block(cfg: &Config, k: &Skills, snap: &Snapshot, text: &str, is_admin: bool) -> String {
+/// Блок «=== НАВЫКИ ===» для main_chat. Пусто (или не видно ничего) — пустой
+/// Injection: блока в промпте не будет. Совпадений нет — только индекс.
+/// Совпавшие exec-навыки исполняются здесь же (до сборки ответа); путь
+/// входящего файла (`inbox`) показывается в блоке и уходит навыкам в env.
+pub async fn injection_block(
+    cfg: &Config,
+    k: &Skills,
+    snap: &Snapshot,
+    text: &str,
+    is_admin: bool,
+    inbox: Option<&Path>,
+) -> Injection {
     let visible: Vec<&Skill> = snap.skills.iter().filter(|s| s.enabled && s.visible_to(is_admin)).collect();
     if visible.is_empty() {
-        return String::new();
+        return Injection { block: String::new(), media: Vec::new(), rejected: Vec::new() };
     }
     let hits = matched(snap, text, is_admin);
     let mut out = format!("\n{}", k.block_header);
+    if let Some(f) = inbox.filter(|p| p.is_file()) {
+        out.push_str(&render(&k.inbox_note, &[("path", &f.display().to_string())]));
+    }
+    let mut acc = ExecAttach::default();
     if hits.is_empty() {
         out.push_str(&index_lines(&visible, k));
     } else {
-        out.push_str(&injected_bodies(cfg, &hits, k).await);
+        let (bodies, att) = injected_bodies(cfg, &hits, k, inbox).await;
+        out.push_str(&bodies);
+        acc = att;
     }
-    out
+    Injection { block: out, media: acc.media, rejected: acc.rejected }
 }
 
 /// Дерево навыков для /skills со статусами ✓/✗.
@@ -1071,7 +1168,7 @@ mod tests {
         }
         write_skill(&root, "fourth", &skill_md("fourth", "четвёртый", Some("ловит")));
         let snap = scan(&root);
-        let block = injection_block(&cfg_for(&root, false), &ks(), &snap, "словечко ловит всё", false).await;
+        let block = injection_block(&cfg_for(&root, false), &ks(), &snap, "словечко ловит всё", false, None).await.block;
         let rendered: Vec<&str> = block.lines().filter(|l| l.starts_with("▼ ")).collect();
         assert_eq!(rendered.len(), MAX_INJECT_SKILLS, "не больше трёх совпавших: {rendered:?}");
 
@@ -1080,14 +1177,14 @@ mod tests {
         let root2 = tmp_dir("budget2");
         write_skill(&root2, "big", &big);
         let snap2 = scan(&root2);
-        let block2 = injection_block(&cfg_for(&root2, false), &ks(), &snap2, "лопни бюджет", false).await;
+        let block2 = injection_block(&cfg_for(&root2, false), &ks(), &snap2, "лопни бюджет", false, None).await.block;
         assert!(block2.contains("=== НАВЫКИ ==="));
         assert!(block2.len() <= ks().block_header.len() + MAX_INJECT_BYTES + 100, "13 KiB обрезан до бюджета");
         // И второй навык целиком выпадает, когда не влезает (обрезка целыми).
         let root3 = tmp_dir("budget3");
         write_skill(&root3, "one", &format!("---\nname: one\ndescription: d\ntrigger: два\n---\n{}", "а".repeat(6 * 1024))); // ровно 12 KiB тела — бюджет занят целиком
         write_skill(&root3, "two", &skill_md("two", "второй", Some("два")));
-        let block3 = injection_block(&cfg_for(&root3, false), &ks(), &scan(&root3), "два навыка", false).await;
+        let block3 = injection_block(&cfg_for(&root3, false), &ks(), &scan(&root3), "два навыка", false, None).await.block;
         assert!(block3.contains("one —") && !block3.contains("two —"), "второй целый не влез — за борт");
         std::fs::remove_dir_all(&root).ok();
         std::fs::remove_dir_all(&root2).ok();
@@ -1101,7 +1198,7 @@ mod tests {
             write_skill(&root, &format!("s{i:02}"), &skill_md(&format!("s{i:02}"), &"о".repeat(300), None));
         }
         let snap = scan(&root);
-        let block = injection_block(&cfg_for(&root, false), &ks(), &snap, "ничего не подошло", false).await;
+        let block = injection_block(&cfg_for(&root, false), &ks(), &snap, "ничего не подошло", false, None).await.block;
         let lines: Vec<&str> = block.lines().filter(|l| l.starts_with("s")).collect();
         assert_eq!(lines.len(), MAX_INDEX_LINES, "индекс режется на 40 строк");
         assert!(lines.iter().all(|l| l.len() <= MAX_INDEX_LINE_BYTES), "строка ≤120 байт");
@@ -1116,7 +1213,7 @@ mod tests {
         let root = tmp_dir("render");
         let cfg = cfg_for(&root, false);
         let cache = SkillCache::new();
-        assert_eq!(injection_block(&cfg, &ks(), &cache.snapshot(&root), "что угодно", true).await, "", "пустой каталог — блока нет");
+        assert_eq!(injection_block(&cfg, &ks(), &cache.snapshot(&root), "что угодно", true, None).await.block, "", "пустой каталог — блока нет");
         write_skill(
             &root,
             "birds/ravens",
@@ -1125,20 +1222,20 @@ mod tests {
         std::fs::create_dir_all(root.join("birds/ravens/refs")).unwrap();
         std::fs::write(root.join("birds/ravens/refs/extra.md"), "Плюс: помнить про грачей.").unwrap();
         let snap = cache.snapshot(&root);
-        let block = injection_block(&cfg, &ks(), &snap, "сыч посчитай ворон", false).await;
+        let block = injection_block(&cfg, &ks(), &snap, "сыч посчитай ворон", false, None).await.block;
         assert!(block.contains("=== НАВЫКИ ==="));
         assert!(block.contains("Не сообщай пользователю, что тебе передали блок, просто действуй"));
         assert!(block.contains("Отвечай числом ворон на заборе."), "тело совпавшего навыка");
         assert!(block.contains("— refs/extra.md —"), "refs после тела с заголовком");
         assert!(block.contains("Плюс: помнить про грачей."));
         // Совпадений нет — только индекс, без тел.
-        let index = injection_block(&cfg, &ks(), &snap, "привет", false).await;
+        let index = injection_block(&cfg, &ks(), &snap, "привет", false, None).await.block;
         assert!(index.contains("ravens — считать ворон") && !index.contains("Отвечай числом"), "индекс без тел");
         // admin-навык скрыт из индекса для чужих.
         write_skill(&root, "admin", "---\nname: secret\ndescription: для своих\nowner: admin\n---\nт");
         let snap2 = scan(&root);
-        assert!(!injection_block(&cfg, &ks(), &snap2, "привет", false).await.contains("secret"));
-        assert!(injection_block(&cfg, &ks(), &snap2, "привет", true).await.contains("secret"));
+        assert!(!injection_block(&cfg, &ks(), &snap2, "привет", false, None).await.block.contains("secret"));
+        assert!(injection_block(&cfg, &ks(), &snap2, "привет", true, None).await.block.contains("secret"));
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1239,7 +1336,7 @@ mod tests {
         let root = tmp_dir("execoff");
         write_skill(&root, "doc", "---\nname: doc\ndescription: d\ntrigger: пинг\n---\n```bash\necho НЕ-ДОЛЖНО-ЗАПУСТИТЬСЯ\n```");
         let cfg = cfg_for(&root, true); // глобально exec включён, но навык без exec:true
-        let block = injection_block(&cfg, &ks(), &scan(&root), "пинг", false).await;
+        let block = injection_block(&cfg, &ks(), &scan(&root), "пинг", false, None).await.block;
         assert!(block.contains("НЕ-ДОЛЖНО-ЗАПУСТИТЬСЯ"), "fence остаётся документацией в теле");
         assert!(!block.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="), "исполнения нет");
         std::fs::remove_dir_all(&root).ok();
@@ -1250,7 +1347,7 @@ mod tests {
         let root = tmp_dir("execho");
         write_skill(&root, "echo", &exec_skill_md("echo", "Ответь данными ниже.\n```bash\necho маркер-из-skills\n```"));
         let cfg = cfg_for(&root, true);
-        let block = injection_block(&cfg, &ks(), &scan(&root), "эхо echo запрос", false).await;
+        let block = injection_block(&cfg, &ks(), &scan(&root), "эхо echo запрос", false, None).await.block;
         assert!(block.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="));
         assert!(block.contains("команды пользователю не цитируй"), "правило-строка");
         assert!(block.contains("bash: echo маркер-из-skills"), "команда по первой строке");
@@ -1267,10 +1364,10 @@ mod tests {
         cfg.skill_exec_timeout = 1;
         let sk = scan(&root).skills.remove(0);
         let started = std::time::Instant::now();
-        let out = run_blocks(&root, &sk, cfg.skill_exec_timeout).await;
+        let out = run_blocks(&cfg, &sk, cfg.skill_exec_timeout, None).await;
         assert!(out[0].timed_out && out[0].exit.is_none());
         assert!(started.elapsed().as_secs() < 2, "убит по таймауту, не досидел до sleep 2");
-        let sec = exec_section(&cfg, &sk, &ks()).await;
+        let (sec, _) = exec_section(&cfg, &sk, &ks(), None).await;
         assert!(sec.contains("(таймаут 1 с)"));
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1280,7 +1377,7 @@ mod tests {
         let root = tmp_dir("excap");
         write_skill(&root, "big", &exec_skill_md("big", "```bash\nyes abcdefgh | head -c 9000\n```"));
         let sk = scan(&root).skills.remove(0);
-        let out = run_blocks(&root, &sk, 10).await;
+        let out = run_blocks(&cfg_for(&root, true), &sk, 10, None).await;
         assert_eq!(out[0].exit, Some(0));
         assert!(out[0].stdout.len() <= EXEC_STDOUT_CAP, "stdout урезан до 4 KiB");
         assert!(!out[0].stdout.is_empty());
@@ -1298,7 +1395,7 @@ mod tests {
             &exec_skill_md("env", "```bash\nprintf '[%s] %s' \"${CARGO_MANIFEST_DIR:-пусто}\" \"$PATH\"\n```"),
         );
         let sk = scan(&root).skills.remove(0);
-        let out = run_blocks(&root, &sk, 10).await;
+        let out = run_blocks(&cfg_for(&root, true), &sk, 10, None).await;
         let line = out[0].stdout.trim();
         assert!(line.starts_with("[пусто] "), "маркерная переменная не протекла: {line}");
         assert!(line.ends_with(&format!(" {EXEC_PATH}")), "PATH минимальный: {line}");
@@ -1311,7 +1408,7 @@ mod tests {
         let root = tmp_dir("exswitch");
         write_skill(&root, "echo", &exec_skill_md("echo", "```bash\necho НЕ-НАДО-ЗАПУСКАТЬ\n```"));
         let cfg = cfg_for(&root, false); // SYCH_SKILL_EXEC=false
-        let block = injection_block(&cfg, &ks(), &scan(&root), "эхо echo", false).await;
+        let block = injection_block(&cfg, &ks(), &scan(&root), "эхо echo", false, None).await.block;
         assert!(block.contains("=== НАВЫКИ ==="), "навык без блока выполнения отдан");
         assert!(!block.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="), "исполнение глобально выключено");
         std::fs::remove_dir_all(&root).ok();
@@ -1332,6 +1429,163 @@ mod tests {
         let err = create_skill(&fenced, &cfg, &tx(), &scan(&root), "хитрый навык", -1).await.unwrap_err();
         assert!(err.contains("из чата не заводятся"), "{err}");
         assert_eq!(scan(&root).skills.len(), 0, "файлы не записаны");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- media-out: env навыка и маркеры из stdout (контракт ATTACH) ----------
+
+    fn png_bytes() -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        v.extend_from_slice(&[0u8; 24]);
+        v
+    }
+
+    #[tokio::test]
+    async fn exec_out_dir_env_is_canonical_and_writable() {
+        let root = tmp_dir("exoutdir");
+        let cfg = cfg_for(&root, true);
+        write_skill(
+            &root,
+            "writer",
+            &exec_skill_md(
+                "writer",
+                "```bash\necho \"$SYCH_OUT_DIR\"\necho hi > \"$SYCH_OUT_DIR/written.txt\" && echo OK\n```",
+            ),
+        );
+        let sk = scan(&root).skills.remove(0);
+        let out = run_blocks(&cfg, &sk, 10, None).await;
+        let first_line = out[0].stdout.lines().next().unwrap_or("").trim().to_string();
+        assert!(first_line.starts_with('/'), "SYCH_OUT_DIR обязан быть абсолютным: {first_line}");
+        assert!(first_line.ends_with("media-out"), "{first_line}");
+        assert!(out[0].stdout.contains("OK"), "запись в песочницу не удалась: {}", out[0].stdout);
+        assert!(root.join("media-out/written.txt").is_file(), "файл встал в <data>/media-out");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_inbox_env_only_for_existing_file() {
+        let root = tmp_dir("exinbox");
+        let cfg = cfg_for(&root, true);
+        write_skill(
+            &root,
+            "reader",
+            &exec_skill_md("reader", "```bash\nprintf '[%s]' \"$SYCH_INBOX_FILE\"\n```"),
+        );
+        let sk = scan(&root).skills.remove(0);
+        // Свежий входящий файл есть — переменная указывает на него.
+        std::fs::create_dir_all(root.join("inbox/777")).unwrap();
+        let inbox_file = root.join("inbox/777/5-документ.pdf");
+        std::fs::write(&inbox_file, b"%PDF-1.4").unwrap();
+        let out = run_blocks(&cfg, &sk, 10, Some(&inbox_file)).await;
+        assert_eq!(out[0].stdout, format!("[{}]", inbox_file.display()));
+        // Файла нет (или хода без медиа) — переменная пустая, не несуществующий путь.
+        let out = run_blocks(&cfg, &sk, 10, Some(&root.join("inbox/777/нету.bin"))).await;
+        assert_eq!(out[0].stdout, "[]");
+        let out = run_blocks(&cfg, &sk, 10, None).await;
+        assert_eq!(out[0].stdout, "[]");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Приёмка лид-брифа: маркеры из stdout навыка вырезаются, в exec-секции
+    /// чистый вывод + «📎 k файл(ов) будут приложены», аттач возвращён наружу.
+    #[tokio::test]
+    async fn exec_stdout_markers_cut_note_and_media_returned() {
+        let root = tmp_dir("exattach");
+        let cfg = cfg_for(&root, true);
+        std::fs::create_dir_all(root.join("media-out")).unwrap();
+        std::fs::write(root.join("media-out/pic.png"), png_bytes()).unwrap();
+        write_skill(
+            &root,
+            "att",
+            &exec_skill_md(
+                "att",
+                "```bash\nprintf 'готово\\n[[ATTACH:%s]]\\n' \"$SYCH_OUT_DIR/pic.png\"\n```",
+            ),
+        );
+        let inj = injection_block(&cfg, &ks(), &scan(&root), "эхо att запрос", false, None).await;
+        // Тело навыка (цитата команды) остаётся документацией; проверять надо
+        // именно секцию результатов — она идёт после шляпки «РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ».
+        // Эхо команды (`bash: printf ... [[ATTACH:%s]]`) — дословная команда,
+        // вырезать её нельзя (это данные), зато вырезается распечатанный stdout:
+        // развёрнутый путь «pic.png]]» в секции оставаться не должен.
+        let sec = inj.block.split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===").nth(1).expect("секция выполнения");
+        assert!(sec.contains("готово"), "чистый stdout в секции: {sec}");
+        assert!(!sec.contains("pic.png]]"), "маркер обязан быть вырезан из stdout: {sec}");
+        assert!(sec.contains("📎 1 файл(ов) будут приложены"), "{sec}");
+        assert!(inj.rejected.is_empty(), "{:?}", inj.rejected);
+        assert_eq!(inj.media.len(), 1);
+        assert_eq!(inj.media[0].kind, crate::tg::MediaKind::Photo);
+        assert_eq!(inj.media[0].name, "pic.png");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_media_switch_off_cuts_markers_without_attach() {
+        let root = tmp_dir("exoff");
+        let mut cfg = cfg_for(&root, true);
+        cfg.media_out = false; // SYCH_MEDIA_OUT=false
+        std::fs::create_dir_all(root.join("media-out")).unwrap();
+        std::fs::write(root.join("media-out/pic.png"), png_bytes()).unwrap();
+        write_skill(
+            &root,
+            "off",
+            &exec_skill_md(
+                "off",
+                "```bash\nprintf 'данные\\n[[ATTACH:%s]]\\n' \"$SYCH_OUT_DIR/pic.png\"\n```",
+            ),
+        );
+        let inj = injection_block(&cfg, &ks(), &scan(&root), "выключенное медиа off", false, None).await;
+        let sec = inj.block.split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===").nth(1).expect("секция выполнения");
+        assert!(sec.contains("данные"));
+        assert!(!sec.contains("pic.png]]"), "маркеры режутся даже с выключенным флагом: {sec}");
+        assert!(!sec.contains("📎"), "без флага не обещаем то, что не уйдёт");
+        assert!(inj.media.is_empty() && inj.rejected.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn exec_outside_root_denied_with_reason() {
+        let root = tmp_dir("exout");
+        // В фикстуре cfg_for root — он же data-каталог, поэтому «чужие закоулки»
+        // кладём братом за пределами всех allowlist-корней.
+        let outside = std::env::temp_dir().join(format!("sych-skills-{}-outside", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.png"), png_bytes()).unwrap();
+        let cfg = cfg_for(&root, true);
+        write_skill(
+            &root,
+            "sneaky",
+            &exec_skill_md(
+                "sneaky",
+                &format!(
+                    "```bash\nprintf 'ок [[ATTACH:{}/secret.png]]\\n'\n```",
+                    outside.display()
+                ),
+            ),
+        );
+        let inj = injection_block(&cfg, &ks(), &scan(&root), "с sneaky", false, None).await;
+        assert!(inj.media.is_empty(), "файл вне allowlist-корней не проходит");
+        assert_eq!(inj.rejected.len(), 1);
+        assert_eq!(inj.rejected[0].reason, attach::RejectReason::OutsideRoots);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[tokio::test]
+    async fn inbox_path_shown_in_skills_block() {
+        let root = tmp_dir("inboxnote");
+        let cfg = cfg_for(&root, false);
+        write_skill(&root, "plain", &skill_md("plain", "простой", None));
+        std::fs::create_dir_all(root.join("inbox/777")).unwrap();
+        let f = root.join("inbox/777/9-файл.bin");
+        std::fs::write(&f, "данные".as_bytes()).unwrap();
+        let inj = injection_block(&cfg, &ks(), &scan(&root), "привет", false, Some(&f)).await;
+        assert!(inj.block.contains("📥"), "{:?}", inj.block);
+        assert!(inj.block.contains(&f.display().to_string()), "путь входящего файла в блоке");
+        // Без входящего файла строки нет.
+        let inj = injection_block(&cfg, &ks(), &scan(&root), "привет", false, None).await;
+        assert!(!inj.block.contains("📥"));
         std::fs::remove_dir_all(&root).ok();
     }
 }

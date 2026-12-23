@@ -2,6 +2,7 @@
 //! порт `logic.js:105-744`). Порядок узлов = порядок Сыча, ветки M2/M3 помечены
 //! явно и пока проваливаются в общий ответ.
 
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use chrono::Utc;
 use teloxide::types::Message;
 use tracing::Instrument;
 
+use crate::attach;
 use crate::config::Config;
 use crate::dossier;
 use crate::llm::roles::{self, AnswerBudget, AnswerCtx};
@@ -22,7 +24,7 @@ use crate::sources;
 use crate::stats;
 use crate::store::{Ingested, Store};
 use crate::texts;
-use crate::tg::{self, OutMsg, TgSender};
+use crate::tg::{self, OutMedia, OutMsg, TgSender};
 use crate::triggers;
 
 /// Всё, что нужно конвейеру: конфиг, БД, LLM, отправка, id бота из getMe.
@@ -391,11 +393,17 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
 
     // [21.5] Медиа (M2, §5.2): фото/стикер/видео → vision-части, текстовые
     // документы → в текст сообщения. Отказ по формату/весу — persona-строка.
+    // Скачанные фото/видео/документы параллельно ложатся в <data>/inbox/<chat_id>/
+    // (контракт ATTACH §3) — навык получит путь через SYCH_INBOX_FILE даже тогда,
+    // когда модель вложение «не ест».
     let mut parts: Vec<serde_json::Value> = Vec::new();
     let mut budget = AnswerBudget::Dialog;
     let mut prompt_text = text.clone();
+    let mut inbox_file: Option<PathBuf> = None;
     if has_media {
-        match prepare_media(ctx, &msg, &tx).await {
+        let (flow, saved) = prepare_media(ctx, &msg, &tx).await;
+        inbox_file = saved;
+        match flow {
             MediaFlow::Vision { part, kind } => {
                 parts.push(part);
                 budget = match kind {
@@ -441,19 +449,36 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     // [21.6] Картинка-по-URL (M3, §5.2): Сыч тащил первую jpg/png/gif-ссылку из
     // текста (или реплая) без всякой защиты (карта §11.3). Мы берём ту же ветку,
     // но с SSRF-политикой: отказ по приватным адресам/чужим редиректам — тихий,
-    // отвечаем текстом (как пустой catch у Сыча, только с логом).
+    // отвечаем текстом (как пустой catch у Сыча, только с логом). Контракт ATTACH
+    // §1в: скачанные сырые байты храним и докидываем фото к ответу (vision-часть
+    // остаётся), под SYCH_MEDIA_OUT.
+    let mut url_photo: Option<OutMedia> = None;
     if !has_media && parts.is_empty() {
         let candidate = media::extract_image_url(&prompt_text)
             .or_else(|| reply_text.as_deref().and_then(media::extract_image_url));
         if let Some(url) = candidate {
             let max_bytes = ctx.cfg.max_media_mb as u64 * 1024 * 1024;
             match media::fetch_url_image(&ctx.cfg.search_domains_allow, max_bytes, &url, &tx.chat).await {
-                Ok(Prepared::Vision { part, kind }) => {
+                Ok(Prepared::Vision { part, kind, bytes }) => {
                     parts.push(part);
                     budget = match kind {
                         VisionKind::Video => AnswerBudget::Video,
                         VisionKind::Image => AnswerBudget::Grounded,
                     };
+                    if ctx.cfg.media_out
+                        && let Some(k) =
+                            attach::bytes_as_media(&bytes, attach::MediaLimits::from_cfg(&ctx.cfg))
+                    {
+                        url_photo = Some(OutMedia {
+                            chat_id,
+                            thread,
+                            reply_to: Some(message_id),
+                            bytes,
+                            kind: k,
+                            caption: None,
+                            name: None,
+                        });
+                    }
                     tracing::info!("картинка по URL взята (SSRF-политика пройдена)");
                 }
                 Ok(Prepared::TextDoc { .. }) => unreachable!("картинка текстовым не бывает"),
@@ -579,12 +604,20 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
 
     // Навыки (спека «Навыки»): hot-reload по fingerprint перед каждой сборкой
     // промпта; блок встаёт после search_block перед репликой (см. prompts).
-    // Совпавшие exec-навыки исполняются здесь же — до отправки запроса модели.
+    // Совпавшие exec-навыки исполняются здесь же — до отправки запроса модели;
+    // файлы из их stdout (контракт ATTACH) доедут до ответного хода.
     let skills_snapshot = ctx.skills.snapshot(&ctx.cfg.skills_path);
     let sender_is_admin = ctx.cfg.admin_user_id.is_some() && sender_uid == ctx.cfg.admin_user_id;
-    let skills_block =
-        skills::injection_block(&ctx.cfg, &tx.skills, &skills_snapshot, &prompt_text, sender_is_admin)
-            .await;
+    let injection = skills::injection_block(
+        &ctx.cfg,
+        &tx.skills,
+        &skills_snapshot,
+        &prompt_text,
+        sender_is_admin,
+        inbox_file.as_deref(),
+    )
+    .await;
+    let skills_block = injection.block;
 
     let answer_ctx = AnswerCtx {
         chat_id,
@@ -645,20 +678,42 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
         reply
     };
 
-    let sent_id = tg::send_chunked(&ctx.tg, chat_id, thread, Some(message_id), &reply).await?;
-    if let Some(mid) = sent_id {
-        // Ответ бота — в ту же ленту: история строится из messages.
-        ctx.store
-            .append_bot_reply(chat_id, &topic_key, Some(mid), &reply)
-            .await?;
-        tracing::info!("ответ отправлен ({} симв.)", reply.chars().count());
+    // Контракт ATTACH (§1б/§4): маркеры [[ATTACH:]] в выводе модели — недоверенные:
+    // вырезаются (в ленту и в историю идёт чистый текст), файлы проходят досмотр
+    // attach-модулем и уходят после текста. Первыми — файлы навыка (о них модель
+    // видела «📎» в exec-секции), затем маркеры модели, затем фото из поиска;
+    // сверх потолка в 4 всё отклоняется с TooMany (in-character строка).
+    let (reply, model_media, mut rejected) = split_attach(ctx, &reply);
+    let mut attachments = injection.media;
+    attach::cap_add(&mut attachments, &mut rejected, model_media);
+    let mut media: Vec<OutMedia> = attachments
+        .into_iter()
+        .map(|a| OutMedia {
+            chat_id,
+            thread,
+            reply_to: Some(message_id),
+            bytes: a.bytes,
+            kind: a.kind,
+            caption: None,
+            name: Some(a.name),
+        })
+        .collect();
+    if let Some(photo) = url_photo {
+        if media.len() < attach::MAX_ATTACHMENTS {
+            media.push(photo);
+        } else {
+            tracing::warn!("фото из поиска не влезло в потолок аттачей ответа");
+        }
+    }
+    let notes = rejected_notes(ctx, &rejected);
+    let sent_id =
+        deliver(ctx, &topic_key, chat_id, thread, message_id, reply, media, notes, typing).await?;
+    if sent_id.is_some() {
         // Рефлекс после ОТПРАВЛЕННОГО ответа (M2, §8.2): fire-and-forget.
         if let Some(uid) = sender_uid {
             dossier::spawn_reflex(ctx.clone(), chat_id, uid);
         }
     }
-
-    drop(typing);
     Ok(())
 }
 
@@ -766,7 +821,8 @@ async fn maybe_react(
     });
 }
 
-/// Одиночный ответ (досье/отказ): чанками в ленту + в историю, typing гасим.
+/// Одиночный ответ (досье/отказ/развлекуха): те же правила ATTACH, что у
+/// основного ответа — маркеры вырезаются, досмотренные файлы уходят следом.
 async fn finish_one_shot(
     ctx: &Arc<Ctx>,
     topic_key: &str,
@@ -774,17 +830,147 @@ async fn finish_one_shot(
     thread: Option<i32>,
     reply_to: i64,
     text: String,
-    mut typing: Option<tg::TypingGuard>,
+    typing: Option<tg::TypingGuard>,
 ) -> anyhow::Result<()> {
+    let (clean, attachments, rejected) = split_attach(ctx, &text);
+    let media = attachments
+        .into_iter()
+        .map(|a| OutMedia {
+            chat_id,
+            thread,
+            reply_to: Some(reply_to),
+            bytes: a.bytes,
+            kind: a.kind,
+            caption: None,
+            name: Some(a.name),
+        })
+        .collect();
+    let notes = rejected_notes(ctx, &rejected);
+    deliver(ctx, topic_key, chat_id, thread, reply_to, clean, media, notes, typing)
+        .await
+        .map(|_| ())
+}
+
+/// Разобрать исходящий текст по контракту ATTACH: под SYCH_MEDIA_OUT — полный
+/// досмотр (файлы только из allowlist-корней), без флага — одно вырезание
+/// маркеров. Без маркеров дисковых ходов нет вовсе.
+fn split_attach(
+    ctx: &Ctx,
+    text: &str,
+) -> (String, Vec<attach::Attachment>, Vec<attach::Rejected>) {
+    if !text.contains("[[ATTACH") {
+        return (text.to_string(), Vec::new(), Vec::new());
+    }
+    if !ctx.cfg.media_out {
+        return (attach::strip_markers(text), Vec::new(), Vec::new());
+    }
+    let ex = attach::extract(
+        text,
+        &attach::media_roots(&ctx.cfg),
+        attach::MediaLimits::from_cfg(&ctx.cfg),
+    );
+    (ex.text, ex.media, ex.rejected)
+}
+
+/// Отказные строки по отклонённым маркерам (лид-бриф §2): {name} — имя файла
+/// из маркера, {limit} — размерный потолок. Дубли (модель повторила битый
+/// маркер) схлопываются, спамить в чат нечем не будем.
+fn rejected_notes(ctx: &Ctx, rejected: &[attach::Rejected]) -> Vec<String> {
+    if rejected.is_empty() {
+        return Vec::new();
+    }
+    let c = &ctx.texts.get().chat;
+    let mut out: Vec<String> = Vec::new();
+    for r in rejected {
+        let name = r
+            .raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&r.raw)
+            .trim_matches(|ch| ch == '[' || ch == ']')
+            .to_string();
+        let line = match r.reason {
+            attach::RejectReason::TooLarge => texts::render(
+                &c.media_too_large,
+                &[
+                    ("name", &name),
+                    ("limit", &format!("10 МБ фото / {} МБ прочее", ctx.cfg.media_out_max_mb)),
+                ],
+            ),
+            attach::RejectReason::TooMany => c.media_too_many.clone(),
+            attach::RejectReason::TypeMismatch | attach::RejectReason::BadFormat => {
+                texts::render(&c.media_bad_type, &[("name", &name)])
+            }
+            attach::RejectReason::NotFound | attach::RejectReason::OutsideRoots => {
+                texts::render(&c.media_denied_path, &[("name", &name)])
+            }
+        };
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// Доставка ответа хода (контракт ATTACH §4): сначала чистый текст чанками,
+/// затем медиа: caption — весь текст, если ≤1024 знаков (и только у первого
+/// файла, подпись не должна дублироваться чанками), иначе медиа без подписи.
+/// Сбой SendAudio/SendVideo повторяется документом (send_media_retry); финальный
+/// сбой — persona-строка media_send_failed, цикл не рвётся. Ответ бота пишется
+/// в ленту чистым текстом; возвращает id последнего текстового сообщения.
+// Единая точка доставки хода: набор параметров — зеркало finish_one_shot + медиа.
+#[allow(clippy::too_many_arguments)]
+async fn deliver(
+    ctx: &Arc<Ctx>,
+    topic_key: &str,
+    chat_id: i64,
+    thread: Option<i32>,
+    reply_to: i64,
+    text: String,
+    media: Vec<OutMedia>,
+    mut notes: Vec<String>,
+    mut typing: Option<tg::TypingGuard>,
+) -> anyhow::Result<Option<i64>> {
     if typing.is_none() {
         typing = Some(tg::TypingGuard::start(ctx.tg.clone(), chat_id, thread));
     }
-    let sent = tg::send_chunked(&ctx.tg, chat_id, thread, Some(reply_to), &text).await?;
-    if let Some(mid) = sent {
+    let sent_id = tg::send_chunked(&ctx.tg, chat_id, thread, Some(reply_to), &text).await?;
+    if !media.is_empty() {
+        let caption = attach::caption_for(&text);
+        let mut first = true;
+        for mut m in media {
+            m.caption = if first { caption.clone() } else { None };
+            first = false;
+            let name = m.name.clone().unwrap_or_else(|| "?".into());
+            if let Err(e) = tg::send_media_retry(&ctx.tg, m).await {
+                tracing::warn!("медиа «{name}» не ушло: {e:#}");
+                let line = ctx.texts.get().chat.media_send_failed.clone();
+                if !notes.contains(&line) {
+                    notes.push(line);
+                }
+            }
+        }
+    }
+    if !notes.is_empty() {
+        let _ = ctx
+            .tg
+            .clone()
+            .send(OutMsg {
+                chat_id,
+                thread,
+                reply_to: Some(reply_to),
+                text: notes.join("\n"),
+                markdown: false,
+            })
+            .await;
+    }
+    if let Some(mid) = sent_id {
+        // Ответ бота — в ту же ленту: история строится из messages.
         ctx.store.append_bot_reply(chat_id, topic_key, Some(mid), &text).await?;
+        tracing::info!("ответ отправлен ({} симв.)", text.chars().count());
     }
     drop(typing);
-    Ok(())
+    Ok(sent_id)
 }
 
 /// Чем конвейер наполнит ответ после скачивания вложения.
@@ -799,7 +985,14 @@ enum MediaFlow {
 
 /// Порт логики media-ветки logic.js:494-560 c нашими улучшениями: лимит
 /// проверяется по метаданным ДО скачивания, MIME-политика — в media::prepare.
-async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message, t: &crate::texts::Texts) -> MediaFlow {
+/// Скачанные фото/видео/документы дополнительно ложатся в <data>/inbox/<chat_id>/
+/// (контракт ATTACH §3) — путь уходит наружу даже при Reject/Failed исходе
+/// ветки, навык получит его через SYCH_INBOX_FILE.
+async fn prepare_media(
+    ctx: &Arc<Ctx>,
+    msg: &Message,
+    t: &crate::texts::Texts,
+) -> (MediaFlow, Option<PathBuf>) {
     let max_bytes = ctx.cfg.max_media_mb as u64 * 1024 * 1024;
     let over = |size: Option<u64>| size.is_some_and(|s| s > max_bytes);
 
@@ -815,29 +1008,35 @@ async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message, t: &crate::texts::Texts) -
         // Берём последний вариант — самый большой (так делал Сыч: [length-1]).
         match ph.last() {
             Some(p) => ("photo", p.file.id.0.clone(), Some(p.file.size as u64), "image/jpeg".into(), None, false),
-            None => return MediaFlow::Failed,
+            None => return (MediaFlow::Failed, None),
         }
     } else {
-        return MediaFlow::Failed;
+        return (MediaFlow::Failed, None);
     };
 
     if over(size) {
-        return MediaFlow::Reject(media::Reject::TooBig.persona_line(&t.chat));
+        return (MediaFlow::Reject(media::Reject::TooBig.persona_line(&t.chat)), None);
     }
     // Анимированный стикер: Сыч не качал вовсе — экономим трафик сразу.
     if kind == "sticker" && animated {
         tracing::debug!("анимированный стикер — картинку не тащим, эмодзи-подпись уже в тексте");
-        return MediaFlow::Failed;
+        return (MediaFlow::Failed, None);
     }
     let bytes = match ctx.tg.clone().fetch_file(file_id, max_bytes).await {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!("скачивание не удалось: {e:#}");
-            return MediaFlow::Failed;
+            return (MediaFlow::Failed, None);
         }
     };
-    match media::prepare(kind, &mime, bytes.len() as u64, animated, name.as_deref(), &bytes, &t.chat) {
-        Ok(Prepared::Vision { part, kind }) => MediaFlow::Vision { part, kind },
+    // Входящий файл навыкам — сразу после скачивания, до MIME-вердикта: даже
+    // «🗿 Эт че за формат?» не лишает exec-навык шанса разобрать файл руками.
+    let saved = match kind {
+        "photo" | "video" | "document" => save_inbox(ctx, msg, kind, name.as_deref(), &bytes),
+        _ => None,
+    };
+    let flow = match media::prepare(kind, &mime, bytes.len() as u64, animated, name.as_deref(), &bytes, &t.chat) {
+        Ok(Prepared::Vision { part, kind, .. }) => MediaFlow::Vision { part, kind },
         Ok(Prepared::TextDoc { name, text }) => {
             MediaFlow::TextDoc(crate::texts::render(
                 &t.chat.doc_prefix,
@@ -845,7 +1044,61 @@ async fn prepare_media(ctx: &Arc<Ctx>, msg: &Message, t: &crate::texts::Texts) -
             ))
         }
         Err(r) => MediaFlow::Reject(r.persona_line(&t.chat)),
+    };
+    (flow, saved)
+}
+
+/// Сохранить входящий файл в <data>/inbox/<chat_id>/{message_id}-{имя}: имя
+/// санитизируется (только [A-Za-z0-9._-], без «..» и разделителей), размер уже
+/// ограничен лимитом скачивания (SYCH_MAX_MEDIA_MB). Ошибка — warn и None:
+/// без файла конвейер живёт как раньше.
+fn save_inbox(
+    ctx: &Ctx,
+    msg: &Message,
+    kind: &str,
+    name: Option<&str>,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    let dir = attach::inbox_dir(&ctx.cfg, msg.chat.id.0);
+    if std::fs::create_dir_all(&dir).is_err() {
+        tracing::warn!("inbox: каталог {} не создан", dir.display());
+        return None;
     }
+    let path = dir.join(inbox_file_name(i64::from(msg.id.0), kind, name));
+    match std::fs::write(&path, bytes) {
+        Ok(()) => {
+            tracing::debug!("inbox: {} байт → {}", bytes.len(), path.display());
+            Some(path)
+        }
+        Err(e) => {
+            tracing::warn!("inbox: запись {} не удалась: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Имя файла в inbox: id сообщения (уникальность и порядок) + оригинальное имя
+/// без «опасных» символов; без имени — заголовок по виду медиа.
+fn inbox_file_name(message_id: i64, kind: &str, name: Option<&str>) -> String {
+    let mut cleaned: String = name
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    // Ведущие/хвостовые точки — пища для «..»; длина имени ограничена.
+    cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.chars().count() > 64 {
+        cleaned = cleaned.chars().take(64).collect();
+    }
+    if cleaned.is_empty() {
+        cleaned = match kind {
+            "photo" => "photo.jpg",
+            "video" => "video.mp4",
+            _ => "document.bin",
+        }
+        .to_string();
+    }
+    format!("{message_id}-{cleaned}")
 }
 
 fn hit_triples(hits: &[search::Hit]) -> Vec<(String, String, String)> {
@@ -1060,6 +1313,22 @@ fn detect_media_kind(msg: &Message) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_names_are_sanitised_and_unique_per_message() {
+        // Точка-точка-слэш и не-ASCII не должны пролезть в имя файла.
+        assert_eq!(inbox_file_name(7, "document", Some("../../etc/passwd")), "7-_.._etc_passwd");
+        assert_eq!(inbox_file_name(9, "photo", None), "9-photo.jpg");
+        assert_eq!(inbox_file_name(9, "video", None), "9-video.mp4");
+        // Одно лишь «...» — это не имя, берём заголовок по виду медиа.
+        assert_eq!(inbox_file_name(3, "document", Some("...")), "3-document.bin");
+        // Пробелы/кириллица — в подчёркивания, расширение живёт.
+        assert_eq!(inbox_file_name(11, "document", Some("злой файл.mp4")), "11-_________.mp4");
+        // Длинное имя режется, путь от имени не собирается.
+        let long = "a".repeat(200);
+        let name = inbox_file_name(1, "document", Some(&long));
+        assert!(name.chars().count() <= "1-".chars().count() + 64);
+    }
 
     /// Секция `[chat]` из боевого texts.toml — для тестов рестарта.
     fn chat() -> crate::texts::Chat {

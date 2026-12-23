@@ -457,6 +457,8 @@ exec_timeout = "(таймаут {secs} с)\n"
 exec_exit = "(выход {code})\n"
 exec_none = "(не запустилось)\n"
 exec_stderr = "stderr:\n"
+exec_attach_note = "📎 {count} файл(ов) будут приложены к ответу — не перечисляй пути в тексте.\n"
+inbox_note = "📥 Входящий файл сохранён: {path} — исполняемые навыки видят его как SYCH_INBOX_FILE.\n"
 refs_header = "— refs/{name} —"
 
 tree_empty = '🎓 Навыков пока ни одного. Учи: «сыч создай навык: …»'

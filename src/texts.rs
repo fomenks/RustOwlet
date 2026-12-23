@@ -166,6 +166,11 @@ pub struct Skills {
     pub exec_exit: String,
     pub exec_none: String,
     pub exec_stderr: String,
+    /// Строка в exec-секции: сколько файлов из stdout навыка будут приложены
+    /// к ответу этого хода (контракт ATTACH).
+    pub exec_attach_note: String,
+    /// Строка в skills-блоке: путь сохранённого входящего файла (SYCH_INBOX_FILE).
+    pub inbox_note: String,
     pub refs_header: String,
     pub tree_empty: String,
     pub tree_header: String,
@@ -335,7 +340,8 @@ mod tests {
             "alert_wrote", "alert_added", "alert_activated"]),
         ("skills", &[
             "block_header", "index_header", "exec_header", "exec_bash", "exec_timeout", "exec_exit",
-            "exec_none", "exec_stderr", "refs_header", "tree_empty", "tree_header", "tree_admin_mark",
+            "exec_none", "exec_stderr", "exec_attach_note", "inbox_note",
+            "refs_header", "tree_empty", "tree_header", "tree_admin_mark",
             "denied", "created_card", "deleted_card", "failed_line", "exec_deny_reason",
             "author_spec", "author_meta", "author_names", "author_no_names"]),
     ];

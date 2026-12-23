@@ -204,6 +204,14 @@ async fn run_bot() -> anyhow::Result<()> {
         let wctx = ctx.clone();
         tokio::spawn(async move { sych_rs::dossier::worker_loop(wctx).await });
     }
+    // Media-out (контракт ATTACH, лид-бриф §3): песочницы <data>/media-out и
+    // <data>/inbox + TTL-sweep (SYCH_MEDIA_TMP_TTL_HOURS) — первый проход сразу
+    // при старте (пережившее простой добро не должно жить вечно), далее почасово.
+    sych_rs::attach::ensure_media_dirs(&cfg);
+    {
+        let wcfg = cfg.clone();
+        tokio::spawn(async move { sych_rs::attach::sweep_loop(wcfg).await });
+    }
     // Тикер напоминаний (M3, §9.2): тот же ритм 60 с; первый тик немедленный —
     // просроченные после рестарта доходят сразу.
     {

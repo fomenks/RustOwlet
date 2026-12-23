@@ -34,8 +34,10 @@ pub const DOCUMENT_MIME_ALLOWLIST: &[&str] = &[
 /// Что делает конвейер с вложением после скачивания.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Prepared {
-    /// vision-часть: часть content-массива + тип для ставок (фото/видео).
-    Vision { part: Value, kind: VisionKind },
+    /// vision-часть: часть content-массива + тип для ставок (фото/видео) +
+    /// сырые байты (контракт ATTACH §1в: фото из поиска докидывается к ответу
+    /// отдельным аттачем, vision при этом остаётся).
+    Vision { part: Value, kind: VisionKind, bytes: Vec<u8> },
     /// Текстовый документ — содержимое идёт в текст сообщения (лимитировано).
     TextDoc { name: String, text: String },
 }
@@ -150,7 +152,7 @@ fn vision_part(kind: VisionKind, mime: &str, bytes: &[u8]) -> Prepared {
         // LiteLLM-расширение (протокол §1e): как image_url — HTTP 400.
         VisionKind::Video => json!({"type": "video_url", "video_url": {"url": url}}),
     };
-    Prepared::Vision { part, kind }
+    Prepared::Vision { part, kind, bytes: bytes.to_vec() }
 }
 
 /// data-URL: `data:<mime>;base64,<payload>`. Base64 — свой код (60 строк),
@@ -433,7 +435,7 @@ mod tests {
     #[test]
     fn photo_becomes_image_url_part() {
         let p = prepare("photo", "image/jpeg", 1000, false, None, b"fo", &chat()).unwrap();
-        let Prepared::Vision { part, kind } = p else { panic!("ожидался vision") };
+        let Prepared::Vision { part, kind, .. } = p else { panic!("ожидался vision") };
         assert_eq!(kind, VisionKind::Image);
         assert_eq!(part["type"], "image_url");
         assert_eq!(part["image_url"]["url"], "data:image/jpeg;base64,Zm8=");
@@ -442,7 +444,7 @@ mod tests {
     #[test]
     fn video_becomes_video_url_part_with_mime_defaults() {
         let p = prepare("video", "", 5_000_000, false, None, b"foo", &chat()).unwrap();
-        let Prepared::Vision { part, kind } = p else { panic!("ожидался vision") };
+        let Prepared::Vision { part, kind, .. } = p else { panic!("ожидался vision") };
         assert_eq!(kind, VisionKind::Video);
         assert_eq!(part["type"], "video_url");
         assert_eq!(part["video_url"]["url"], "data:video/mp4;base64,Zm9v");

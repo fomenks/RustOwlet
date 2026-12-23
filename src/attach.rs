@@ -10,7 +10,7 @@
 //! Гифы наружу всегда едут документом: Bot API ботам анимации не доверяет.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use fancy_regex::Regex;
 
@@ -329,6 +329,124 @@ pub fn caption_for(text: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+// ---------- Пути media-out, sweep и вспомогательные разборки (часть B) ----------
+
+/// Каталог исходящих файлов навыков: `<data>/media-out` (родитель db_path —
+/// он же allowlist-корень `media_roots`).
+pub fn media_out_dir(cfg: &Config) -> PathBuf {
+    cfg.db_path
+        .parent()
+        .map(|p| p.join("media-out"))
+        .unwrap_or_else(|| PathBuf::from("media-out"))
+}
+
+/// Корень входящих файлов: `<data>/inbox`, на один уровень — каталоги чатов.
+pub fn inbox_root(cfg: &Config) -> PathBuf {
+    cfg.db_path.parent().map(|p| p.join("inbox")).unwrap_or_else(|| PathBuf::from("inbox"))
+}
+
+/// Каталог входящих файлов чата: `<data>/inbox/<chat_id>`.
+pub fn inbox_dir(cfg: &Config, chat_id: i64) -> PathBuf {
+    inbox_root(cfg).join(chat_id.to_string())
+}
+
+/// Создать каталоги media-out/inbox (идемпотентно). Ошибка — warn: без песочницы
+/// вывод навыков просто не примется attach-досмотром, бот не падает.
+pub fn ensure_media_dirs(cfg: &Config) {
+    for dir in [media_out_dir(cfg), inbox_root(cfg)] {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!("media-out: каталог «{}» не создан: {e}", dir.display());
+        }
+    }
+}
+
+/// Убрать файлы старше TTL по mtime (рекурсивно; каталоги не трогаем — гонки с
+/// пишемщими навыками). Возвращает число удалённых файлов.
+pub fn sweep_stale(dir: &Path, ttl: std::time::Duration) -> usize {
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(ttl) else {
+        return 0; // TTL больше эпохи — чистить нечего
+    };
+    let mut removed = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if stale && std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// TTL-проход по media-out и inbox (knob SYCH_MEDIA_TMP_TTL_HOURS).
+pub fn sweep_media_tmp(cfg: &Config) -> usize {
+    let ttl = std::time::Duration::from_secs(cfg.media_tmp_ttl_hours.saturating_mul(3600));
+    let mut n = 0usize;
+    for d in [media_out_dir(cfg), inbox_root(cfg)] {
+        n += sweep_stale(&d, ttl);
+    }
+    if n > 0 {
+        tracing::info!("media-out: sweep убрал {n} устаревших файл(ов) (TTL {} ч)", cfg.media_tmp_ttl_hours);
+    }
+    n
+}
+
+/// Почасовой тикер sweep'а (лид-бриф §3): первый тик немедленный — старый
+/// мусор, накопленный за простой, уходит сразу после старта.
+pub async fn sweep_loop(cfg: Arc<Config>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        sweep_media_tmp(&cfg);
+    }
+}
+
+/// Вырезать маркеры БЕЗ досмотра (SYCH_MEDIA_OUT=false): маркеры наружу и в
+/// промпт не уходят, но и с диска ничего не читаем — файлы всё равно не шлются.
+pub fn strip_markers(text: &str) -> String {
+    if !text.contains("[[ATTACH") {
+        return text.to_string();
+    }
+    attach_re().replace_all(text, "").to_string().trim().to_string()
+}
+
+/// Вид медиа для байтов в памяти (картинка из поиска, лид-бриф §1в): решает
+/// магик, гиф — документ; без магика или сверх лимита — None (не докидываем).
+pub fn bytes_as_media(bytes: &[u8], limits: MediaLimits) -> Option<MediaKind> {
+    let sniff = sniff_magic(bytes)?;
+    let kind = if sniff == Sniff::Gif { MediaKind::Document } else { sniff.kind() };
+    let limit = if kind == MediaKind::Photo { limits.photo_bytes } else { limits.other_bytes };
+    (bytes.len() as u64 <= limit).then_some(kind)
+}
+
+/// Допустить партию аттачей к ответу с общим потолком MAX_ATTACHMENTS
+/// (stdout навыков + вывод модели складываются): лишнее — в rejected с TooMany.
+pub fn cap_add(
+    media: &mut Vec<Attachment>,
+    rejected: &mut Vec<Rejected>,
+    incoming: impl IntoIterator<Item = Attachment>,
+) {
+    for a in incoming {
+        if media.len() >= MAX_ATTACHMENTS {
+            tracing::warn!("attach: «{}» — сверх потолка аттачей на ответ, отклонён", a.name);
+            rejected.push(Rejected { raw: a.name.clone(), reason: RejectReason::TooMany });
+        } else {
+            media.push(a);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +721,79 @@ mod tests {
         let roots = media_roots(&cfg);
         assert!(roots.iter().all(|r| r.exists()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- paths, sweep, strip, bytes ----------
+
+    #[test]
+    fn media_dirs_hang_off_data_dir() {
+        let dir = std::env::temp_dir().join(format!("sych-attach-{}-dirs", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = Config::test_value(dir.join("data/sych.db"));
+        assert_eq!(media_out_dir(&cfg), dir.join("data/media-out"));
+        assert_eq!(inbox_root(&cfg), dir.join("data/inbox"));
+        assert_eq!(inbox_dir(&cfg, -100220), dir.join("data/inbox/-100220"));
+        ensure_media_dirs(&cfg);
+        assert!(dir.join("data/media-out").is_dir());
+        assert!(dir.join("data/inbox").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_removes_old_but_keeps_fresh() {
+        let s = sand("sweep");
+        std::fs::create_dir_all(s.root.join("777")).unwrap();
+        write(&s.root, "out.png", &png());
+        write(&s.root.join("777"), "in.pdf", &pdf());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // TTL=0 — всё протухло: файлы летят, каталоги (в т.ч. чатов) не трогаем.
+        assert_eq!(sweep_stale(&s.root, std::time::Duration::ZERO), 2);
+        assert!(!s.root.join("out.png").exists());
+        assert!(s.root.join("777").is_dir(), "каталоги sweep не удаляет");
+        // TTL с запасом — свежее остаётся.
+        write(&s.root, "fresh.png", &png());
+        assert_eq!(sweep_stale(&s.root, std::time::Duration::from_secs(3600)), 0);
+        assert!(s.root.join("fresh.png").exists());
+    }
+
+    #[test]
+    fn strip_markers_cuts_without_validation() {
+        let src = "есть кадр\n[[ATTACH:/нет/такого.png]]\nи typed [[ATTACH:video=/x/y.mp4]] хвост";
+        let cut = strip_markers(src);
+        assert!(!cut.contains("[[ATTACH"), "{cut}");
+        assert!(cut.contains("есть кадр") && cut.contains("хвост"));
+        // Без маркеров — текст не меняется вовсе (и дисковых ходов нет).
+        assert_eq!(strip_markers("чистый текст"), "чистый текст");
+    }
+
+    #[test]
+    fn bytes_as_media_rules() {
+        let lim = NO_LIMITS;
+        assert_eq!(bytes_as_media(&png(), lim), Some(MediaKind::Photo));
+        assert_eq!(bytes_as_media(&mp4(), lim), Some(MediaKind::Video));
+        assert_eq!(bytes_as_media(&gif(), lim), Some(MediaKind::Document), "гиф — документ");
+        assert_eq!(bytes_as_media("не картинка вовсе".as_bytes(), lim), None, "без магика — не докидываем");
+        // Фото сверх своего лимита — не докидываем (даже и неdocument'ом).
+        let tight = MediaLimits { photo_bytes: 8, other_bytes: 1024 * 1024 };
+        assert_eq!(bytes_as_media(&png(), tight), None);
+    }
+
+    #[test]
+    fn cap_add_enforces_total_four() {
+        let s = sand("capadd");
+        let mk = |i: usize| Attachment {
+            kind: MediaKind::Photo,
+            path: s.root.clone(),
+            name: format!("f{i}.png"),
+            bytes: png(),
+        };
+        let mut media = vec![mk(0), mk(1), mk(2)];
+        let mut rejected = Vec::new();
+        // Первая партия добирается до потолка, вторая — вся в TooMany.
+        cap_add(&mut media, &mut rejected, vec![mk(3), mk(4)]);
+        assert_eq!(media.len(), MAX_ATTACHMENTS);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason, RejectReason::TooMany);
+        assert_eq!(rejected[0].raw, "f4.png");
     }
 }
