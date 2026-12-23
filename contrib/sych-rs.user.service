@@ -1,0 +1,51 @@
+# Пользовательский systemd-юнит «Сыча» — канонический вариант для жизни под
+# обычным пользователем (без root и без sudo). Ставится в ~/.config/systemd/user.
+#
+# Установка (команды — в README, раздел «Дёплой через systemd»; выполняются
+# вручную, бот сам себя не ставит):
+#   loginctl enable-linger $USER                # сессия живёт без входа в систему
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/sych-rs.user.service ~/.config/systemd/user/sych-rs.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now sych-rs
+#
+# Имя юнита должно совпадать с SYCH_SYSTEMD_UNIT (по умолчанию «sych-rs») —
+# иначе /restart будет дёргать не тот сервис. Для пользовательского юнита боту
+# нужна ещё команда рестарта: SYCH_RESTART_CMD=systemctl --user restart sych-rs.service
+# (по умолчанию он дёргает системный «systemctl restart …» и упирается в polkit).
+#
+# Чем этот файл отличается от contrib/sych-rs.service: нет строки User= (в
+# пользовательском менеджере сервис и так идёт под владельцем сессии), и [Install]
+# целится в default.target — системного multi-user.target в user-менеджере нет.
+# Цели network-online тоже нет: сетевые up-and-wait таргеты живут только в
+# системном менеджере, а polling у Сыча сам повторяет до подъёма сети.
+
+[Unit]
+Description=Сыч — Telegram-бот (порт на Rust, sych-rs), пользовательский юнит
+Documentation=file:///opt/sych-rs/docs/02-arhitektura.md
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/sych-rs
+# Секреты и настройки — в .env того же каталога; файл не должен быть мировым.
+EnvironmentFile=/opt/sych-rs/.env
+ExecStart=/opt/sych-rs/target/release/sych-rs
+# Перезапуск после любого падения ( Сыч жил на pm2 c тем же смыслом).
+Restart=always
+RestartSec=5
+# SIGTERM — штатная остановка: конвейер дослушивается, писатель БД досушивает
+# очередь и корректно «ложится спать» (см. лог). Таймаут с запасом.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+# Мягкий песочник работает и в user-менеджере (через user-namespace, ядро и
+# systemd это умеют): /tmp — отдельная чистая копия, системные каталоги — только
+# на чтение; база лежит в WorkingDirectory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# Логи — в журнал пользователя (`journalctl --user -u sych-rs -f`).
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

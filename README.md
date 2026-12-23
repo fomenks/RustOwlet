@@ -108,33 +108,46 @@ cargo run --release -- import --in backups/sych-2026-12-18.json
 падения, `journalctl` собирает логи, а `/restart` из чата работает только так
 (вне systemd команда честно отказывает — см. §Команды).
 
-Юнит-файл лежит в [`contrib/sych-rs.service`](contrib/sych-rs.service).
-Ставится вручную, тремя командами (бот сам `sudo` не дёргает и систему не трогает):
+Два юнит-файла в `contrib/`: [`sych-rs.user.service`](contrib/sych-rs.user.service)
+(пользовательский, канонический — без root) и [`sych-rs.service`](contrib/sych-rs.service)
+(системный, с `User=` — если сознательно хотите сервис в `/etc/systemd/system`).
+Оба ставятся вручную (бот сам `sudo` не дёргает и систему не трогает). Сборка одна
+на оба варианта: `cd ~/sych-rs && cargo build --release` (юниты смотрят в `target/release`).
+
+### Вариант 1 (канонический): пользовательский юнит, без sudo
 
 ```bash
-# 1. собрать релизную сборку (юнит смотрит в target/release)
-cd ~/sych-rs && cargo build --release
+loginctl enable-linger $USER                # сессия и бот живут без входа в систему
+mkdir -p ~/.config/systemd/user
+cp contrib/sych-rs.user.service ~/.config/systemd/user/sych-rs.service
+systemctl --user daemon-reload
+systemctl --user enable --now sych-rs
+```
 
-# 2. поставить юнит (путь и User= внутри файла должны совпадать с вашими)
+В `.env` добавить `SYCH_RESTART_CMD=systemctl --user restart sych-rs.service` —
+иначе `/restart` дёргает системный `systemctl restart …` и упирается в polkit.
+
+### Вариант 2: системный юнит (нужен sudo)
+
+```bash
 sudo cp contrib/sych-rs.service /etc/systemd/system/sych-rs.service
 sudo systemctl daemon-reload
-
-# 3. включить и запустить
 sudo systemctl enable --now sych-rs
 ```
 
-Проверить и почитать логи:
+Проверить и почитать логи (для пользовательского юнита — с `--user`):
 
 ```bash
-systemctl status sych-rs --no-pager
-journalctl -u sych-rs -n 50 --no-pager   # или -f для хвоста в реальном времени
+systemctl status sych-rs --no-pager         # или systemctl --user status sych-rs
+journalctl -u sych-rs -n 50 --no-pager      # или journalctl --user -u sych-rs -f
 ```
 
-Остановить/перезапустить вручную:
+Остановить/перезапустить вручную (так же, как «сыч /restart» из чата; SIGTERM —
+штатная остановка: писатель БД досушивает очередь):
 
 ```bash
-sudo systemctl restart sych-rs   # то же самое, что «сыч /restart» из чата
-sudo systemctl stop sych-rs      # SIGTERM: писатель БД досушивает очередь
+systemctl restart sych-rs                   # или systemctl --user restart sych-rs
+systemctl stop sych-rs                      # или systemctl --user stop sych-rs
 ```
 
 Важные детали:
@@ -143,28 +156,17 @@ sudo systemctl stop sych-rs      # SIGTERM: писатель БД досушив
   (по умолчанию `sych-rs`) — иначе `/restart` будет дёргать не тот сервис;
 - **права на рестарт**: бот работает не от root, и `systemctl restart` для
   *системного* юнита по умолчанию упирается в polkit («Interactive authentication
-  required» — проверено живьём). Чтобы `/restart` из чата работал, вариант 1 —
-  завести юнит в пользовательском режиме:
-
-  ```bash
-  loginctl enable-linger $USER
-  mkdir -p ~/.config/systemd/user
-  sed 's#^User=.*##; s#/opt/sych-rs#$HOME/sych-rs#g' \
-    contrib/sych-rs.service > ~/.config/systemd/user/sych-rs.service
-  systemctl --user daemon-reload
-  systemctl --user enable --now sych-rs
-  ```
-
-  и указать боту команду: `SYCH_RESTART_CMD=systemctl --user restart sych-rs.service`.
-  Вариант 2 — оставить системный юнит и выдать polkit-правило на
+  required» — проверено живьём). Поэтому канонический путь — пользовательский
+  юнит (вариант 1); альтернатива для системного — выдать polkit-правило на
   `systemctl restart sych-rs.service` (это уже правка системы, делается вручную);
 - `/restart` определяет «мы под systemd» по `INVOCATION_ID`/`NOTIFY_SOCKET`, а не
   по наличию `/run/systemd/system` (сокет есть на любом systemd-хосте, включая
-  запуск бота через `nohup`);
-- `.env` должен принадлежать тому же пользователю, что указан в `User=`, и не
-  быть мировым: `chmod 600 ~/sych-rs/.env`;
+  запуск бота через `nohup`); пользовательский юнит `INVOCATION_ID` тоже даёт;
+- `.env` должен принадлежать тому же пользователю, что запускает бота (в
+  системном юните — указанному в `User=`), и не быть мировым: `chmod 600 ~/sych-rs/.env`;
 - боту не нужны права root: база и WAL-файлы лежат в `WorkingDirectory`,
-  наружу он только ходит (Telegram + LLM API).
+  наружу он только ходит (Telegram + LLM API). Песочник (`NoNewPrivileges`,
+  `PrivateTmp`, `ProtectSystem`) работает и в user-менеджере через user-namespace.
 
 ## Команды чата (M3)
 
