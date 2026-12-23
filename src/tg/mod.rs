@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use teloxide::net::Download as _;
-use teloxide::payloads::{SendChatActionSetters, SendMessageSetters, SetMessageReactionSetters};
+use teloxide::payloads::{
+    SendAudioSetters, SendChatActionSetters, SendDocumentSetters, SendMessageSetters,
+    SendPhotoSetters, SendVideoSetters, SendVoiceSetters, SetMessageReactionSetters,
+};
 use teloxide::prelude::Requester;
 use teloxide::types::{
     ChatAction, ChatId, LinkPreviewOptions, MessageId, ParseMode, ReactionType, ReplyParameters,
@@ -32,6 +35,43 @@ pub struct OutMsg {
     pub markdown: bool,
 }
 
+/// Вид исходящего медиа (контракт ATTACH). Гифы сюда не доходят: attach.rs
+/// заранее превращает их в Document (боты animation не аплоадят).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Photo,
+    Video,
+    Audio,
+    Voice,
+    Document,
+}
+
+/// Медиа «наружу»: байты из памяти (fs-доступ на аутгоуне не светится), вид,
+/// необязательная подпись (caption ≤1024) и имя файла для Bot API.
+#[derive(Debug, Clone)]
+pub struct OutMedia {
+    pub chat_id: i64,
+    pub thread: Option<i32>,
+    pub reply_to: Option<i64>,
+    pub bytes: Vec<u8>,
+    pub kind: MediaKind,
+    pub caption: Option<String>,
+    pub name: Option<String>,
+}
+
+/// Имя файла по умолчанию, когда аттач пришёл без имени: Telegram требует
+/// filename в multipart, содержимое он нюхает сам.
+fn default_media_name(kind: MediaKind) -> String {
+    match kind {
+        MediaKind::Photo => "photo.jpg",
+        MediaKind::Video => "video.mp4",
+        MediaKind::Audio => "audio.mp3",
+        MediaKind::Voice => "voice.ogg",
+        MediaKind::Document => "document.bin",
+    }
+    .to_string()
+}
+
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// Абстракция отправки: боевая реализация — teloxide, в интеграционных тестах —
@@ -50,6 +90,10 @@ pub trait TgSender: Send + Sync {
     fn leave_chat(self: Arc<Self>, chat_id: i64) -> BoxFuture<()>;
     /// Статус юзера в чате строчкой: creator|administrator|member|restricted|left|kicked.
     fn get_chat_member_status(self: Arc<Self>, chat_id: i64, user_id: i64) -> BoxFuture<anyhow::Result<String>>;
+    /// Отправка медиа «наружу» (контракт ATTACH): фото/видео/аудио/голосовые/
+    /// документы из памяти. Ошибку возвращаем наружу — вызывающий ответит
+    /// in-character и цикл не оборвётся.
+    fn send_media(self: Arc<Self>, m: OutMedia) -> BoxFuture<anyhow::Result<()>>;
 }
 
 /// Бот + кэшированный профиль из getMe. botId у Сыча брался из префикса токена
@@ -169,6 +213,69 @@ impl TgSender for TgSenderImpl {
             Ok(s.to_string())
         })
     }
+
+    fn send_media(self: Arc<Self>, m: OutMedia) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(async move {
+            // InputFile из памяти: fs-фича teloxide не нужна (и не включается),
+            // multipart тащит сам teloxide-core через reqwest.
+            let name =
+                m.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| default_media_name(m.kind));
+            let file = teloxide::types::InputFile::memory(m.bytes).file_name(name);
+            let chat = ChatId(m.chat_id);
+            // У каждого Send* свой тип запроса, поэтому общие сеттеры — макросом.
+            // Caption уходит без parse_mode: markdown в подписи ломает entity-парсер,
+            // а текст ответа к этому моменту уже доставлен отдельно.
+            macro_rules! send {
+                ($req:expr, $what:literal) => {{
+                    let mut req = $req;
+                    if let Some(c) = m.caption.clone() {
+                        req = req.caption(c);
+                    }
+                    if let Some(t) = m.thread {
+                        req = req.message_thread_id(ThreadId(MessageId(t)));
+                    }
+                    if let Some(r) = m.reply_to {
+                        req = req.reply_parameters(ReplyParameters::new(MessageId(r as i32)));
+                    }
+                    req.await.map(|_| ()).with_context(|| $what.to_string())
+                }};
+            }
+            match m.kind {
+                MediaKind::Photo => send!(self.bot.send_photo(chat, file), "SendPhoto не ушёл")?,
+                MediaKind::Video => send!(self.bot.send_video(chat, file), "SendVideo не ушёл")?,
+                MediaKind::Audio => send!(self.bot.send_audio(chat, file), "SendAudio не ушёл")?,
+                MediaKind::Voice => send!(self.bot.send_voice(chat, file), "SendVoice не ушёл")?,
+                MediaKind::Document => {
+                    send!(self.bot.send_document(chat, file), "SendDocument не ушёл")?
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Доставка медиа с страховкой из лид-брифа §4: сбой SendAudio/SendVideo — повторить
+/// тот же файл документом (Telegram придирчив к контейнерам аудио/видео).
+/// Остальные виды и повторный сбой — ошибка наружу, вызывающий ответит
+/// persona-текстом media_send_failed.
+pub async fn send_media_retry(tg: &Arc<dyn TgSender>, m: OutMedia) -> anyhow::Result<()> {
+    if !matches!(m.kind, MediaKind::Audio | MediaKind::Video) {
+        return tg.clone().send_media(m).await;
+    }
+    // Клон только для потенциального повтора (не больше лимита медиа, разово).
+    let mut fallback = m.clone();
+    fallback.kind = MediaKind::Document;
+    // Имя без хвоста оригинала было бы «document.bin» — оставляем понятное расширение.
+    if fallback.name.is_none() {
+        fallback.name = Some(default_media_name(m.kind));
+    }
+    match tg.clone().send_media(m.clone()).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::warn!("{kind:?} не ушёл ({e:#}), повторяю документом", kind = m.kind);
+            tg.clone().send_media(fallback).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +303,9 @@ pub mod stubs {
         }
         fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
             Box::pin(async { anyhow::bail!("в NullSender нет чат-мемберов") })
+        }
+        fn send_media(self: Arc<Self>, _m: OutMedia) -> BoxFuture<anyhow::Result<()>> {
+            Box::pin(async { anyhow::bail!("в NullSender медиа не шлются") })
         }
     }
 }
@@ -453,6 +563,9 @@ mod tests {
             fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
                 Box::pin(async { anyhow::bail!("нет статусов") })
             }
+            fn send_media(self: Arc<Self>, _m: OutMedia) -> BoxFuture<anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
         }
         let flaky = Arc::new(FlakyMarkdown {
             attempts: Mutex::new(0),
@@ -468,5 +581,77 @@ mod tests {
         assert!(log[0].markdown, "первый заход — с Markdown");
         assert!(!log[1].markdown, "второй заход — без parse_mode");
         assert_eq!(log[1].text, "**привет** мир", "сырой вариант — оригинал без нормализации");
+    }
+
+    #[tokio::test]
+    async fn send_media_retry_falls_back_to_document() {
+        use tokio::sync::Mutex;
+        /// Ловит виды/имена и валит запрошенные.
+        struct KindTg {
+            fail: Vec<MediaKind>,
+            log: Mutex<Vec<(MediaKind, String)>>,
+        }
+        impl TgSender for KindTg {
+            fn send(self: Arc<Self>, _m: OutMsg) -> BoxFuture<anyhow::Result<Option<i64>>> {
+                Box::pin(async { Ok(Some(1)) })
+            }
+            fn typing(self: Arc<Self>, _: i64, _: Option<i32>) -> BoxFuture<()> {
+                Box::pin(async {})
+            }
+            fn fetch_file(self: Arc<Self>, _: String, _: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
+                Box::pin(async { anyhow::bail!("нет файлов") })
+            }
+            fn set_reaction(self: Arc<Self>, _: i64, _: i64, _: String) -> BoxFuture<anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn leave_chat(self: Arc<Self>, _: i64) -> BoxFuture<()> {
+                Box::pin(async {})
+            }
+            fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
+                Box::pin(async { anyhow::bail!("нет статусов") })
+            }
+            fn send_media(self: Arc<Self>, m: OutMedia) -> BoxFuture<anyhow::Result<()>> {
+                Box::pin(async move {
+                    let name = m.name.unwrap_or_else(|| "—".into());
+                    self.log.lock().await.push((m.kind, name));
+                    if self.fail.contains(&m.kind) {
+                        anyhow::bail!("400 chat write failed: invalid {kind:?}", kind = m.kind);
+                    }
+                    Ok(())
+                })
+            }
+        }
+        let media = |kind: MediaKind| OutMedia {
+            chat_id: 1,
+            thread: Some(7),
+            reply_to: None,
+            bytes: vec![1, 2, 3],
+            kind,
+            caption: Some("подпись".into()),
+            name: None,
+        };
+        // Аудио упало — повтор документом, имя fallback сохраняет mp3-расширение.
+        let ktg = Arc::new(KindTg { fail: vec![MediaKind::Audio], log: Mutex::new(vec![]) });
+        let tg: Arc<dyn TgSender> = ktg.clone();
+        send_media_retry(&tg, media(MediaKind::Audio)).await.unwrap();
+        let log = ktg.log.lock().await.clone();
+        assert_eq!(
+            log,
+            vec![
+                (MediaKind::Audio, "—".to_string()),
+                (MediaKind::Document, "audio.mp3".to_string()),
+            ],
+            "после сбоя аудио тот же файл уходит документом"
+        );
+        // Успешное аудио не дублируется документом.
+        let ktg = Arc::new(KindTg { fail: vec![], log: Mutex::new(vec![]) });
+        let tg: Arc<dyn TgSender> = ktg.clone();
+        send_media_retry(&tg, media(MediaKind::Audio)).await.unwrap();
+        assert_eq!(ktg.log.lock().await.len(), 1, "повтора нет, когда первое ушло");
+        // Voice не ретраится: ошибка идёт наружу.
+        let ktg = Arc::new(KindTg { fail: vec![MediaKind::Voice], log: Mutex::new(vec![]) });
+        let tg: Arc<dyn TgSender> = ktg.clone();
+        assert!(send_media_retry(&tg, media(MediaKind::Voice)).await.is_err());
+        assert_eq!(ktg.log.lock().await.len(), 1, "для voice повтор документом не делаем");
     }
 }

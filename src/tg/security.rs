@@ -322,6 +322,9 @@ mod tests {
                 }
             })
         }
+        fn send_media(self: Arc<Self>, _m: crate::tg::OutMedia) -> BoxFuture<anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     struct QuietLlm;

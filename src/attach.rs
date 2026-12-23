@@ -1,0 +1,607 @@
+//! Контракт ATTACH (исходящие медиа, lead brief media-out): строки вида
+//! `[[ATTACH:<путь>]]` или `[[ATTACH:<тип>=<путь>]]` (тип photo|video|audio|
+//! voice|document|auto) приходят из недоверенных источников — stdout навыков и
+//! вывод модели. Здесь маркеры вырезаются из текста, а файлы проходят полный
+//! досмотр: canonicalize + allowlist-корни (каталог навыков, data-каталог,
+//! доп. SYCH_MEDIA_OUT_DIRS), размеры, магик-байты и авто-типизация. Всё
+//! отклонённое уходит в `rejected` с причиной и warning в лог; текст ответа при
+//! этом остаётся чистым — маркеры наружу не уходят.
+//!
+//! Гифы наружу всегда едут документом: Bot API ботам анимации не доверяет.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use fancy_regex::Regex;
+
+use crate::config::Config;
+use crate::tg::MediaKind;
+
+/// Не больше четырёх аттачей на один ответ (лид-бриф §2).
+pub const MAX_ATTACHMENTS: usize = 4;
+/// Лимит подписи к медиа в Bot API, знаков; длиннее — медиа уходит без caption.
+pub const CAPTION_LIMIT: usize = 1024;
+/// Фото тяжелей 10 МБ Bot API не принимает (отдельный от прочего медиа лимит).
+pub const PHOTO_MAX_MB: u32 = 10;
+
+/// Размерные лимиты: фото — жёсткие 10 МБ, прочее — knob SYCH_MEDIA_OUT_MAX_MB.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaLimits {
+    pub photo_bytes: u64,
+    pub other_bytes: u64,
+}
+
+impl MediaLimits {
+    pub fn from_cfg(cfg: &Config) -> Self {
+        Self {
+            photo_bytes: u64::from(PHOTO_MAX_MB) * 1024 * 1024,
+            other_bytes: u64::from(cfg.media_out_max_mb) * 1024 * 1024,
+        }
+    }
+}
+
+/// Причина отказа — по ней вызывающий подбирает отказной текст из [chat].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    /// Файла нет / не читается.
+    NotFound,
+    /// Canonicalized-путь вне allowlist-корней (включая symlink-побеги).
+    OutsideRoots,
+    /// Не влезает в размерный лимит.
+    TooLarge,
+    /// Заявленный тип не совпал с содержимым.
+    TypeMismatch,
+    /// Тип содержимого не опознан вовсе (для typed-маркеров).
+    BadFormat,
+    /// Свыше MAX_ATTACHMENTS аттачей на ответ.
+    TooMany,
+}
+
+impl RejectReason {
+    /// Ключ отказного текста из секции [chat] файла texts.toml.
+    pub fn text_key(self) -> &'static str {
+        match self {
+            RejectReason::NotFound | RejectReason::OutsideRoots => "media_denied_path",
+            RejectReason::TooLarge => "media_too_large",
+            RejectReason::TypeMismatch | RejectReason::BadFormat => "media_bad_type",
+            RejectReason::TooMany => "media_too_many",
+        }
+    }
+}
+
+impl std::fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RejectReason::NotFound => f.write_str("файл не найден или не читается"),
+            RejectReason::OutsideRoots => f.write_str("путь вне allowlist-корней"),
+            RejectReason::TooLarge => f.write_str("размер выше лимита"),
+            RejectReason::TypeMismatch => f.write_str("содержимое не соответствует типу"),
+            RejectReason::BadFormat => f.write_str("тип файла не опознан"),
+            RejectReason::TooMany => f.write_str("слишком много аттачей на ответ"),
+        }
+    }
+}
+
+/// Опознанный по магик-байтам формат (свой детектор — новых крейтов не заводим).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sniff {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    OggOpus,
+    Mp3,
+    Wav,
+    Mp4,
+    Pdf,
+    Zip,
+}
+
+impl Sniff {
+    /// Каким видом медиа этот формат является сам по себе (до гиф-политики).
+    pub fn kind(self) -> MediaKind {
+        match self {
+            Sniff::Png | Sniff::Jpeg | Sniff::Gif | Sniff::Webp => MediaKind::Photo,
+            Sniff::Mp4 => MediaKind::Video,
+            Sniff::Mp3 | Sniff::Wav => MediaKind::Audio,
+            Sniff::OggOpus => MediaKind::Voice,
+            Sniff::Pdf | Sniff::Zip => MediaKind::Document,
+        }
+    }
+}
+
+/// Магик-байты: ровно список лида (png/jpeg/gif/webp/ogg-opus/mp3/wav/mp4-ftyp/
+/// pdf/zip). OGG смотрим по контейнеру `OggS` — Opus внутри есть штатный вариант
+/// голосовых, разбор пакетов глубже не заводим.
+pub fn sniff_magic(bytes: &[u8]) -> Option<Sniff> {
+    let b = bytes;
+    if b.len() >= 8 && b[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some(Sniff::Png);
+    }
+    if b.len() >= 3 && b[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some(Sniff::Jpeg);
+    }
+    if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        return Some(Sniff::Gif);
+    }
+    if b.len() >= 12 && b[..4] == *b"RIFF" && b[8..12] == *b"WEBP" {
+        return Some(Sniff::Webp);
+    }
+    if b.len() >= 12 && b[..4] == *b"RIFF" && b[8..12] == *b"WAVE" {
+        return Some(Sniff::Wav);
+    }
+    if b.starts_with(b"OggS") {
+        return Some(Sniff::OggOpus);
+    }
+    if b.starts_with(b"ID3") {
+        return Some(Sniff::Mp3);
+    }
+    // MPEG-синхрослово без ID3: 11 единичных бит, версия не нулевая.
+    if b.len() >= 2 && b[0] == 0xFF && (b[1] & 0xE0) == 0xE0 && (b[1] & 0x18) != 0 {
+        return Some(Sniff::Mp3);
+    }
+    if b.len() >= 8 && &b[4..8] == b"ftyp" {
+        return Some(Sniff::Mp4);
+    }
+    if b.starts_with(b"%PDF-") {
+        return Some(Sniff::Pdf);
+    }
+    if b.starts_with(b"PK\x03\x04") {
+        return Some(Sniff::Zip);
+    }
+    None
+}
+
+/// Вид медиа по расширению — второй шаг после магик-байтов (лид-бриф §2).
+/// Гиф значится фото: политическая замена на документ происходит позже.
+pub fn kind_by_ext(path: &Path) -> Option<MediaKind> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => MediaKind::Photo,
+        "mp4" | "mov" | "m4v" => MediaKind::Video,
+        "mp3" | "wav" => MediaKind::Audio,
+        "ogg" | "oga" | "opus" => MediaKind::Voice,
+        "pdf" | "zip" => MediaKind::Document,
+        _ => return None,
+    })
+}
+
+/// Итоговый вид медиа: auto — магик→расширение→document; typed — содержимое
+/// обязано совпадать с заявленным (document пропускаем всегда). Гифы наружу —
+/// документы: боты animation не аплоадят, но фото-политика на входе та же.
+fn resolve_kind(
+    hint: Option<MediaKind>,
+    sniff: Option<Sniff>,
+    ext: Option<MediaKind>,
+) -> Result<MediaKind, RejectReason> {
+    let kind = match hint {
+        None => sniff.map(Sniff::kind).or(ext).unwrap_or(MediaKind::Document),
+        Some(MediaKind::Document) => MediaKind::Document,
+        Some(h) => {
+            let native = sniff.map(Sniff::kind).or(ext).ok_or(RejectReason::BadFormat)?;
+            if native != h {
+                return Err(RejectReason::TypeMismatch);
+            }
+            h
+        }
+    };
+    Ok(if sniff == Some(Sniff::Gif) { MediaKind::Document } else { kind })
+}
+
+/// Проверенный аттач: тип, канонический путь, имя для Bot API и байты.
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub kind: MediaKind,
+    pub path: PathBuf,
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Отклонённый маркер (для отказной реплики и лога).
+#[derive(Debug, Clone)]
+pub struct Rejected {
+    /// Сырой маркер целиком (в лог/для ответа).
+    pub raw: String,
+    pub reason: RejectReason,
+}
+
+/// Результат разбора текста: чистый текст (без маркеров), допущенные файлы,
+/// отклонённые — с причинами.
+#[derive(Debug)]
+pub struct Extracted {
+    pub text: String,
+    pub media: Vec<Attachment>,
+    pub rejected: Vec<Rejected>,
+}
+
+/// Allowlist-корни исходящего медиа: каталог навыков, data-каталог (родитель
+/// db_path: inbox/, media-out/) и доп. SYCH_MEDIA_OUT_DIRS (через `;`).
+/// Несуществующие корня выпадают молча — файлов из них всё равно не достать.
+pub fn media_roots(cfg: &Config) -> Vec<PathBuf> {
+    let mut raw = vec![cfg.skills_path.clone()];
+    if let Some(dir) = cfg.db_path.parent() {
+        raw.push(dir.to_path_buf());
+    }
+    for d in cfg.media_out_dirs.split(';') {
+        if !d.trim().is_empty() {
+            raw.push(PathBuf::from(d.trim()));
+        }
+    }
+    raw.into_iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect()
+}
+
+/// Один путь из маркера: canonicalize (symlink-побеги отсекаются на нём —
+/// проверяем уже финальную мишень), allowlist, размеры, магик-байты, типизация.
+pub fn load_and_validate(
+    raw_path: &str,
+    hint: Option<MediaKind>,
+    roots: &[PathBuf],
+    limits: MediaLimits,
+) -> Result<Attachment, RejectReason> {
+    let canon = std::fs::canonicalize(raw_path.trim()).map_err(|_| RejectReason::NotFound)?;
+    if !canon.is_file() {
+        return Err(RejectReason::NotFound);
+    }
+    if !roots.iter().any(|r| canon.starts_with(r)) {
+        return Err(RejectReason::OutsideRoots);
+    }
+    // Пред-проверка по большему из лимитов: гигабайты в память не тащим.
+    let size = std::fs::metadata(&canon).map_err(|_| RejectReason::NotFound)?.len();
+    if size > limits.other_bytes.max(limits.photo_bytes) {
+        return Err(RejectReason::TooLarge);
+    }
+    let bytes = std::fs::read(&canon).map_err(|_| RejectReason::NotFound)?;
+    let kind = resolve_kind(hint, sniff_magic(&bytes), kind_by_ext(&canon))?;
+    let limit = if kind == MediaKind::Photo { limits.photo_bytes } else { limits.other_bytes };
+    if bytes.len() as u64 > limit {
+        return Err(RejectReason::TooLarge);
+    }
+    let name = canon.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(Attachment { kind, path: canon, name, bytes })
+}
+
+fn attach_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // Маркер с необязательным типом; съедаем окружающие пробелы строки и
+        // перевод строки, чтобы после вырезки не оставалось пустых строк.
+        Regex::new(
+            r"(?im)[ \t]*\[\[ATTACH:(?:(photo|video|audio|voice|document|auto)=)?([^\r\n\]]+)\]\][ \t]*(?:\r?\n)?",
+        )
+        .expect("регулярка маркера компилируется")
+    })
+}
+
+fn hint_of(ty: Option<&str>) -> Option<MediaKind> {
+    match ty?.to_ascii_lowercase().as_str() {
+        "photo" => Some(MediaKind::Photo),
+        "video" => Some(MediaKind::Video),
+        "audio" => Some(MediaKind::Audio),
+        "voice" => Some(MediaKind::Voice),
+        "document" => Some(MediaKind::Document),
+        _ => None, // auto (и всё непонятное) — как без типа
+    }
+}
+
+/// Вырезать маркеры из текста и досмотреть файлы. Сверх MAX_ATTACHMENTS (и всё
+/// битое) уходит в `rejected` с warning-ом; чистый текст возвращается всегда —
+/// ответ не роняется из-за битого аттача.
+pub fn extract(text: &str, roots: &[PathBuf], limits: MediaLimits) -> Extracted {
+    let re = attach_re();
+    let mut clean = String::with_capacity(text.len());
+    let mut media: Vec<Attachment> = Vec::new();
+    let mut rejected: Vec<Rejected> = Vec::new();
+    let mut last = 0usize;
+    for cap in re.captures_iter(text) {
+        let Ok(cap) = cap else { break };
+        let whole = match cap.get(0) {
+            Some(m) => m,
+            None => break,
+        };
+        clean.push_str(&text[last..whole.start()]);
+        last = whole.end();
+        let raw = whole.as_str().trim().to_string();
+        let hint = hint_of(cap.get(1).map(|m| m.as_str()));
+        let path = cap.get(2).map(|m| m.as_str()).unwrap_or("").trim();
+        if media.len() >= MAX_ATTACHMENTS {
+            rejected.push(Rejected { raw, reason: RejectReason::TooMany });
+            continue;
+        }
+        match load_and_validate(path, hint, roots, limits) {
+            Ok(a) => media.push(a),
+            Err(reason) => {
+                tracing::warn!("attach: «{path}» отклонён — {reason}");
+                rejected.push(Rejected { raw, reason });
+            }
+        }
+    }
+    clean.push_str(&text[last..]);
+    Extracted { text: clean.trim().to_string(), media, rejected }
+}
+
+/// Подпись к медиа по правилу лида: текст ≤1024 знаков — caption, иначе медиа
+/// уходит без подписи (текст уже доставлен отдельно через send_chunked).
+pub fn caption_for(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > CAPTION_LIMIT {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---------- фикстуры ----------
+
+    fn png() -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        v.extend_from_slice(&[0u8; 24]);
+        v
+    }
+    fn mp3() -> Vec<u8> {
+        let mut v = b"ID3\x03\x00".to_vec();
+        v.extend_from_slice(&[0u8; 30]);
+        v
+    }
+    fn mp4() -> Vec<u8> {
+        let mut v = vec![0u8; 4];
+        v.extend_from_slice(b"ftypisom");
+        v.extend_from_slice(&[0u8; 20]);
+        v
+    }
+    fn ogg() -> Vec<u8> {
+        let mut v = b"OggS".to_vec();
+        v.extend_from_slice(&[0u8; 20]);
+        v
+    }
+    fn gif() -> Vec<u8> {
+        let mut v = b"GIF89a".to_vec();
+        v.extend_from_slice(&[0u8; 20]);
+        v
+    }
+    fn pdf() -> Vec<u8> {
+        let mut v = b"%PDF-1.4\n".to_vec();
+        v.extend_from_slice(&[0u8; 20]);
+        v
+    }
+
+    /// Песочница: allowlist-корень + каталог «снаружи».
+    struct Sand {
+        root: PathBuf,
+        outside: PathBuf,
+    }
+    fn sand(tag: &str) -> Sand {
+        let base = std::env::temp_dir().join(format!("sych-attach-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        Sand {
+            root: std::fs::canonicalize(root).unwrap(),
+            outside: std::fs::canonicalize(outside).unwrap(),
+        }
+    }
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+    const NO_LIMITS: MediaLimits =
+        MediaLimits { photo_bytes: 10 * 1024 * 1024, other_bytes: 50 * 1024 * 1024 };
+
+    // ---------- маркеры ----------
+
+    #[test]
+    fn markers_cut_and_typed() {
+        let s = sand("markers");
+        let photo = write(&s.root, "p.png", &png());
+        let video = write(&s.root, "v.mp4", &mp4());
+        let src = format!(
+            "Держи кадр.\n[[ATTACH:{}]]\nВот видос:\n[[ATTACH:video={}]]  \nхвост",
+            photo.display(),
+            video.display()
+        );
+        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        assert!(!r.text.contains("[[ATTACH"), "маркеры обязаны вырезаться: {:?}", r.text);
+        assert!(r.text.contains("Держи кадр.") && r.text.contains("хвост"));
+        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+        assert_eq!(r.media.len(), 2);
+        assert_eq!(r.media[0].kind, MediaKind::Photo);
+        assert_eq!(r.media[1].kind, MediaKind::Video);
+        assert_eq!(r.media[1].name, "v.mp4");
+    }
+
+    #[test]
+    fn auto_hint_uses_magic() {
+        let s = sand("autohint");
+        let f = write(&s.root, "a.bin", &mp3());
+        let src = format!("auto: [[ATTACH:auto={}]]", f.display());
+        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        assert!(r.rejected.is_empty());
+        assert_eq!(r.media.len(), 1);
+        assert_eq!(r.media[0].kind, MediaKind::Audio, "mp3 по магик-байтам — аудио");
+        assert_eq!(r.text, "auto:", "маркер вырезан целиком");
+    }
+
+    // ---------- безопасность путей ----------
+
+    #[test]
+    #[cfg(unix)] // symlink — unix-only API, на Linux-хосте бота он и проверяется
+    fn symlink_escape_denied() {
+        let s = sand("symlink");
+        let secret = write(&s.outside, "secret.png", &png());
+        let link = s.root.join("escape.png");
+        // В текущем std symlink живёт в os::unix (std::fs::symlink больше нет).
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let src = format!("[[ATTACH:{}]]", link.display());
+        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        assert!(r.media.is_empty(), "симлинк наружу не должен проходить");
+        assert_eq!(r.rejected.len(), 1);
+        assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots);
+    }
+
+    #[test]
+    fn outside_and_missing_denied() {
+        let s = sand("outside");
+        let bad = write(&s.outside, "x.png", &png());
+        let src = format!("[[ATTACH:{}]]\n[[ATTACH:{}/netu.png]]", bad.display(), s.root.display());
+        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        assert!(r.media.is_empty());
+        assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots);
+        assert_eq!(r.rejected[1].reason, RejectReason::NotFound);
+        // Текст чист и без битых маркеров.
+        assert!(!r.text.contains("[[ATTACH"));
+    }
+
+    // ---------- магик-байты и типизация ----------
+
+    #[test]
+    fn magic_detector_signatures() {
+        assert_eq!(sniff_magic(&png()), Some(Sniff::Png));
+        assert_eq!(sniff_magic(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 1]), Some(Sniff::Jpeg));
+        assert_eq!(sniff_magic(&gif()), Some(Sniff::Gif));
+        let mut webp = b"RIFF\x00\x00\x00\x00WEBPVP8 ".to_vec();
+        webp.extend_from_slice(&[0u8; 8]);
+        assert_eq!(sniff_magic(&webp), Some(Sniff::Webp));
+        assert_eq!(sniff_magic(&ogg()), Some(Sniff::OggOpus));
+        assert_eq!(sniff_magic(&mp3()), Some(Sniff::Mp3));
+        assert_eq!(sniff_magic(&[0xFF, 0xFB, 0x90, 0x00]), Some(Sniff::Mp3));
+        let mut wav = b"RIFF\x00\x00\x00\x00WAVEfmt ".to_vec();
+        wav.extend_from_slice(&[0u8; 8]);
+        assert_eq!(sniff_magic(&wav), Some(Sniff::Wav));
+        assert_eq!(sniff_magic(&mp4()), Some(Sniff::Mp4));
+        assert_eq!(sniff_magic(&pdf()), Some(Sniff::Pdf));
+        assert_eq!(sniff_magic(&[b'P', b'K', 3, 4, 0, 0]), Some(Sniff::Zip));
+        assert_eq!(sniff_magic(b"plain text, no magic"), None);
+        assert_eq!(sniff_magic(&[]), None);
+    }
+
+    #[test]
+    fn magic_beats_extension() {
+        let s = sand("magicext");
+        let f = write(&s.root, "list.txt", &png());
+        let r = extract(&format!("[[ATTACH:{}]]", f.display()), std::slice::from_ref(&s.root), NO_LIMITS);
+        assert_eq!(r.media.len(), 1);
+        assert_eq!(r.media[0].kind, MediaKind::Photo, "магик важнее расширения");
+    }
+
+    #[test]
+    fn typed_mismatch_denied_and_unknown_to_document() {
+        let s = sand("mismatch");
+        let pdf_f = write(&s.root, "doc.pdf.png", &pdf());
+        let r = extract(
+            &format!("[[ATTACH:photo={}]]", pdf_f.display()),
+            std::slice::from_ref(&s.root),
+            NO_LIMITS,
+        );
+        assert!(r.media.is_empty(), "pdf под видом фото — отказ");
+        assert_eq!(r.rejected[0].reason, RejectReason::TypeMismatch);
+        // Неопознанное содержимое без типа — уходит документом (auto fallback).
+        let junk = write(&s.root, "junk", b"tot unknown content 12345");
+        let r = extract(&format!("[[ATTACH:{}]]", junk.display()), std::slice::from_ref(&s.root), NO_LIMITS);
+        assert_eq!(r.media.len(), 1);
+        assert_eq!(r.media[0].kind, MediaKind::Document);
+        // document= пропускает что угодно внутри корней.
+        let r = extract(
+            &format!("[[ATTACH:document={}]]", junk.display()),
+            std::slice::from_ref(&s.root),
+            NO_LIMITS,
+        );
+        assert_eq!(r.media[0].kind, MediaKind::Document);
+    }
+
+    #[test]
+    fn gif_goes_as_document() {
+        let s = sand("gif");
+        let f = write(&s.root, "meme.gif", &gif());
+        // auto → document.
+        let r = extract(&format!("[[ATTACH:{}]]", f.display()), std::slice::from_ref(&s.root), NO_LIMITS);
+        assert_eq!(r.media[0].kind, MediaKind::Document, "gif наружу — документ");
+        // photo= — тоже document, но не отказ.
+        let r = extract(
+            &format!("[[ATTACH:photo={}]]", f.display()),
+            std::slice::from_ref(&s.root),
+            NO_LIMITS,
+        );
+        assert!(r.rejected.is_empty());
+        assert_eq!(r.media[0].kind, MediaKind::Document);
+    }
+
+    #[test]
+    fn size_limits_per_kind() {
+        let s = sand("sizes");
+        let p = write(&s.root, "p.png", &png()); // >8 байт
+        let d = write(&s.root, "d.pdf", &pdf());
+        let tight_photo = MediaLimits { photo_bytes: 8, other_bytes: 1024 * 1024 };
+        let r = extract(
+            &format!("[[ATTACH:photo={}]]", p.display()),
+            std::slice::from_ref(&s.root),
+            tight_photo,
+        );
+        assert_eq!(r.rejected[0].reason, RejectReason::TooLarge, "фото сверх своего лимита");
+        let r = extract(
+            &format!("[[ATTACH:document={}]]", p.display()),
+            std::slice::from_ref(&s.root),
+            tight_photo,
+        );
+        assert_eq!(r.media.len(), 1, "тот же файл документом влезает");
+        let tight_other = MediaLimits { photo_bytes: 1024 * 1024, other_bytes: 16 };
+        let r = extract(&format!("[[ATTACH:{}]]", d.display()), std::slice::from_ref(&s.root), tight_other);
+        assert_eq!(r.rejected[0].reason, RejectReason::TooLarge, "документ сверх лимита прочего");
+    }
+
+    #[test]
+    fn count_cap_four() {
+        let s = sand("cap");
+        let mut src = String::new();
+        for i in 0..6 {
+            let f = write(&s.root, &format!("f{i}.png"), &png());
+            src.push_str(&format!("[[ATTACH:{}]]\n", f.display()));
+        }
+        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        assert_eq!(r.media.len(), MAX_ATTACHMENTS);
+        assert_eq!(r.rejected.len(), 2);
+        assert!(r.rejected.iter().all(|x| x.reason == RejectReason::TooMany));
+        assert!(!r.text.contains("[[ATTACH"));
+    }
+
+    // ---------- caption ----------
+
+    #[test]
+    fn caption_limit_1024_chars() {
+        assert_eq!(caption_for("короткая подпись").as_deref(), Some("короткая подпись"));
+        assert_eq!(caption_for("   "), None, "пустая — не подпись");
+        let exactly = "ю".repeat(CAPTION_LIMIT);
+        assert!(caption_for(&exactly).is_some(), "1024 знака — ещё влезает");
+        let over = "ю".repeat(CAPTION_LIMIT + 1);
+        assert_eq!(caption_for(&over), None, "1025 — уже нет");
+    }
+
+    // ---------- roots ----------
+
+    #[test]
+    fn roots_from_cfg() {
+        let dir = std::env::temp_dir().join(format!("sych-attach-{}-roots", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("skills")).unwrap();
+        std::fs::create_dir_all(dir.join("extra1")).unwrap();
+        std::fs::create_dir_all(dir.join("extra2")).unwrap();
+        let mut cfg = Config::test_value(dir.join("data/sych.db"));
+        cfg.skills_path = dir.join("skills");
+        cfg.media_out_dirs =
+            format!("{};{}", dir.join("extra1").display(), dir.join("extra2").display());
+        let roots = media_roots(&cfg);
+        assert!(roots.contains(&std::fs::canonicalize(dir.join("data")).unwrap()));
+        assert!(roots.contains(&std::fs::canonicalize(dir.join("skills")).unwrap()));
+        assert!(roots.contains(&std::fs::canonicalize(dir.join("extra2")).unwrap()));
+        // Несуществующий корень выпадает, а не паникует.
+        cfg.media_out_dirs = "/несуществующий/путь-сич".into();
+        let roots = media_roots(&cfg);
+        assert!(roots.iter().all(|r| r.exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

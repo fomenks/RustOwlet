@@ -347,6 +347,9 @@ mod tests {
         fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
             Box::pin(async { anyhow::bail!("нет статусов") })
         }
+        fn send_media(self: Arc<Self>, _m: crate::tg::OutMedia) -> BoxFuture<anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
     }
 
     fn temp_db(tag: &str) -> std::path::PathBuf {

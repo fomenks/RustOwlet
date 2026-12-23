@@ -1,6 +1,7 @@
 //! Библиотека sych-rs: модули бота. Бинарь (`src/main.rs`) — тонкий bootstrap;
 //! вся логика доступна тестам через этот lib-крюк.
 
+pub mod attach;
 pub mod config;
 pub mod dossier;
 pub mod llm;

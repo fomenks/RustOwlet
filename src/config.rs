@@ -145,6 +145,17 @@ pub struct Config {
     /// пользователя, §3.30). Относительный от cwd или абсолютный. На старте
     /// отсутствует/битый — fail-fast; в рантайме hot-reload по mtime+размеру.
     pub texts_path: PathBuf,
+    // ---- Исходящее медиа (контракт ATTACH, lead brief media-out) ----
+    /// Глобальный выключатель исходящего медиа: false — маркеры [[ATTACH:]]
+    /// вырезаются, но ничего не отправляется.
+    pub media_out: bool,
+    /// Лимит размера не-фото исходящего медиа, МБ. Потолок 50 МБ — верх Bot API.
+    pub media_out_max_mb: u32,
+    /// Доп. allowlist-корни исходящего медиа через `;` (сверх skills-каталога
+    /// и data-каталога).
+    pub media_out_dirs: String,
+    /// TTL временных файлов media-out/inbox, часы; чистка на старте и почасово.
+    pub media_tmp_ttl_hours: u64,
 }
 
 fn get_str(name: &str) -> anyhow::Result<String> {
@@ -271,6 +282,11 @@ impl Config {
             skill_exec: get_bool("SYCH_SKILL_EXEC", true)?,
             skill_exec_timeout: get_parsed("SYCH_SKILL_EXEC_TIMEOUT", 10u64, ">0")?.max(1),
             texts_path: PathBuf::from(get_opt_str("SYCH_TEXTS_PATH", "config/texts.toml")),
+            media_out: get_bool("SYCH_MEDIA_OUT", true)?,
+            // 50 МБ — потолок загрузки Bot API; выше knob'а всё равно не пустят.
+            media_out_max_mb: get_parsed("SYCH_MEDIA_OUT_MAX_MB", 50u32, "1..=50")?.clamp(1, 50),
+            media_out_dirs: get_opt_str("SYCH_MEDIA_OUT_DIRS", ""),
+            media_tmp_ttl_hours: get_parsed("SYCH_MEDIA_TMP_TTL_HOURS", 24u64, ">0")?.max(1),
         })
     }
 
@@ -325,6 +341,10 @@ impl Config {
             // Тексты — боевой файл репо (cargo test идёт из корня крейта);
             // сценарии hot-edit подставляют свой временный путь явно.
             texts_path: PathBuf::from("config/texts.toml"),
+            media_out: true,
+            media_out_max_mb: 50,
+            media_out_dirs: String::new(),
+            media_tmp_ttl_hours: 24,
         }
     }
 }

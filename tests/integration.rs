@@ -18,7 +18,7 @@ use sych_rs::config::{Config, Effort};
 use sych_rs::llm::{AskFuture, ChatOutcome, ChatRequest, Llm, Role};
 use sych_rs::pipeline::{self, Ctx};
 use sych_rs::store::{LlmCallLog, Store};
-use sych_rs::tg::{OutMsg, TgSender};
+use sych_rs::tg::{MediaKind, OutMedia, OutMsg, TgSender};
 
 const BOT_ID: i64 = 999;
 
@@ -94,6 +94,7 @@ fn seeded_rng() -> Arc<Mutex<rand::rngs::StdRng>> {
 /// Накопитель исходящих сообщений + счётчик typing-сердцебиений.
 struct MockTg {
     sent: Mutex<Vec<OutMsg>>,
+    media: Mutex<Vec<OutMedia>>,
     typing_calls: AtomicUsize,
     next_id: AtomicI64,
     reactions: Mutex<Vec<(i64, i64, String)>>,
@@ -104,6 +105,7 @@ impl MockTg {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             sent: Mutex::new(Vec::new()),
+            media: Mutex::new(Vec::new()),
             typing_calls: AtomicUsize::new(0),
             next_id: AtomicI64::new(5000),
             reactions: Mutex::new(Vec::new()),
@@ -113,6 +115,18 @@ impl MockTg {
 
     fn texts(&self) -> Vec<String> {
         self.sent.lock().unwrap().iter().map(|m| m.text.clone()).collect()
+    }
+
+    /// Перехваченные медиа (контракт ATTACH): вид, имя, подпись и байты.
+    /// Аксессоры подключит сценарный тест B/C — до них не используются.
+    #[allow(dead_code)]
+    fn media(&self) -> Vec<OutMedia> {
+        self.media.lock().unwrap().clone()
+    }
+
+    #[allow(dead_code)]
+    fn media_kinds(&self) -> Vec<MediaKind> {
+        self.media().iter().map(|m| m.kind).collect()
     }
 }
 
@@ -152,6 +166,13 @@ impl TgSender for MockTg {
     fn get_chat_member_status(self: Arc<Self>, _: i64, _: i64) -> BoxFuture<anyhow::Result<String>> {
         // Security-протокол в интеграционных сценариях спит (ADMIN_USER_ID нет).
         Box::pin(async { anyhow::bail!("в MockTg статусов нет") })
+    }
+
+    fn send_media(self: Arc<Self>, m: OutMedia) -> BoxFuture<anyhow::Result<()>> {
+        Box::pin(async move {
+            self.media.lock().unwrap().push(m);
+            Ok(())
+        })
     }
 }
 
@@ -265,6 +286,10 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         skill_exec_timeout: 10,
         // Тексты — боевой файл репо (cargo test идёт из корня крейта).
         texts_path: PathBuf::from("config/texts.toml"),
+        media_out: true,
+        media_out_max_mb: 50,
+        media_out_dirs: String::new(),
+        media_tmp_ttl_hours: 24,
     }
 }
 
