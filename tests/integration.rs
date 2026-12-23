@@ -1519,3 +1519,68 @@ async fn attach_incoming_pdf_rejected_but_saved_to_inbox() {
     ctx.store.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// F2 (решение лида): pdf модель не читает, НО файл сохранён в inbox и на
+/// текст матчится exec-навык → ход НЕ обрывается: persona-отказ живёт только
+/// в промпте пометкой, навык получает SYCH_INBOX_FILE, его файл доезжает
+/// исходящим документом, в чат идёт ответ модели (не отказ).
+#[tokio::test]
+async fn attach_pdf_reject_continues_turn_when_skill_matches() {
+    let pdf = fixture("tiny.pdf");
+    let llm = MockLlm::new(&[("answer", &["Распознал, держи разбор."])]);
+    let tg = MockTg::new();
+    tg.with_file("d9", &pdf);
+    let (ctx, data) = mk_ctx_data("att-pdf-skill", llm.clone(), tg.clone()).await;
+    plant_skill(
+        &data.join("skills"),
+        "tools/pdftext",
+        r#"---
+name: pdftext
+description: вытащит сколько можно из pdf руками
+trigger: разбери pdf
+exec: true
+---
+Используй вывод команд ниже.
+```bash
+printf 'pdf %s байт, магик %.5s\n' "$(wc -c < "$SYCH_INBOX_FILE")" "$(head -c 5 "$SYCH_INBOX_FILE")"
+cp "$SYCH_INBOX_FILE" "$SYCH_OUT_DIR/parsed.pdf"
+printf 'готово [[ATTACH:%s]]\n' "$SYCH_OUT_DIR/parsed.pdf"
+```
+"#,
+    );
+
+    pipeline::process_message(
+        ctx.clone(),
+        doc_msg(9, "сыч разбери pdf", "d9", "tiny.pdf", "application/pdf", pdf.len() as u64),
+    )
+    .await;
+
+    // Файл — в inbox, навык читал его через SYCH_INBOX_FILE.
+    let inbox = data.join("inbox/-1001/9-tiny.pdf");
+    assert_eq!(std::fs::read(&inbox).unwrap(), pdf, "pdf в inbox до навыков");
+    // Промпт: пометка об отказе (persona-строка + путь), секция выполнения,
+    // 📎-нота; развёрнутый маркер из stdout вырезан.
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("ход продолжается — answer обязан состояться");
+    assert!(asked.user.contains("🗿") && asked.user.contains("application/pdf"), "отказ пометкой в контексте");
+    assert!(asked.user.contains(&inbox.display().to_string()), "путь сохранённого файла в пометке");
+    assert!(asked.user.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="), "навык отработал в этом же ходу");
+    assert!(asked.user.contains("pdf ") && asked.user.contains("байт, магик %PDF-"), "SYCH_INBOX_FILE живой: {}", asked.user);
+    assert!(asked.user.contains("📎 1 файл(ов) будут приложены"), "{:?}", tg.texts());
+    let sec = asked.user.split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===").nth(1).unwrap();
+    assert!(!sec.contains("parsed.pdf]]"), "маркер вырезан из stdout: {sec}");
+    // Чат: НЕ отказ, а ответ модели; persona-строка в чат не дублируется.
+    assert_eq!(tg.texts(), vec!["Распознал, держи разбор."], "{:?}", tg.texts());
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "исходящий документ от навыка: {media:?}");
+    assert_eq!(media[0].kind, MediaKind::Document);
+    assert_eq!(media[0].name.as_deref(), Some("parsed.pdf"));
+    assert_eq!(media[0].bytes, pdf, "разобранный файл доехал байт в байт");
+    assert_eq!(media[0].caption.as_deref(), Some("Распознал, держи разбор."));
+    assert_eq!(media[0].reply_to, Some(9));
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}

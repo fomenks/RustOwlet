@@ -128,6 +128,8 @@ pub struct Chat {
     pub media_bad_type: String,
     /// Больше четырёх аттачей на ответ — лишние отброшены.
     pub media_too_many: String,
+    /// Отказанный файл сохранён в inbox и его обработает навык ({note},{path}).
+    pub media_saved_for_skills: String,
     pub reminder_essence: String,
     pub reminder_confirm: String,
     pub reminder_deliver: String,
@@ -332,7 +334,7 @@ mod tests {
             "restart_nostart", "restart_refused", "mute_on", "mute_off", "reset_done", "help_guide",
             "media_too_big", "media_bad_format", "media_unreadable", "media_send_failed",
             "media_denied_path", "media_too_large", "media_bad_type", "media_too_many",
-            "reminder_essence",
+            "media_saved_for_skills", "reminder_essence",
             "reminder_confirm", "reminder_deliver", "live_ask_city", "stats_empty", "stats_header", "stats_row",
             "stats_fail", "stats_tokens", "stats_total", "goodbye_admin_left", "goodbyes",
             "dm_refusal",

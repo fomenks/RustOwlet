@@ -422,8 +422,31 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
                 budget = AnswerBudget::Grounded;
             }
             MediaFlow::Reject(line) => {
-                tracing::info!("медиа отклонено: {line}");
-                return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, line, typing).await;
+                // Лид-решение по F2 (гейт M6): честный отказ модели читать
+                // файл — НЕ повод обрывать ход, если файл лёг в inbox И его
+                // есть чем обработать (матчится хотя бы один навык). Тогда
+                // persona-строка уходит в контекст пометкой, навык получит
+                // SYCH_INBOX_FILE как обычно (ниже, в [22]), его аттачи
+                // доедут до ответа. Навыка нет — боевое поведение как раньше:
+                // один отказ in-character ранним выходом. (Войсы/аудио сюда
+                // не доходят — их заглушка отсекает выше, до [21.5].)
+                let takeover = inbox_file.is_some()
+                    && skills_can_handle(ctx, &prompt_text, is_admin_sender(ctx, &msg));
+                if !takeover {
+                    tracing::info!("медиа отклонено: {line}");
+                    return finish_one_shot(ctx, &topic_key, chat_id, thread, message_id, line, typing).await;
+                }
+                let path = inbox_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+                tracing::info!("медиа отклонено ({line}) — подхватывает навык, ход продолжается");
+                let note = rend(&tx.chat.media_saved_for_skills, &[("note", &line), ("path", &path)]);
+                prompt_text = if prompt_text.is_empty() {
+                    note
+                } else {
+                    format!("{prompt_text}\n\n{note}")
+                };
+                // Ответ будет опираться на вывод навыка о локальном файле —
+                // ставка как у прочитанных документов (TextDoc выше).
+                budget = AnswerBudget::Grounded;
             }
             MediaFlow::Failed => {
                 // Порт ветки catch у Сыча: качание упало — отвечаем хотя бы текстом.
@@ -607,7 +630,7 @@ async fn inner(ctx: &Arc<Ctx>, msg: Message) -> anyhow::Result<()> {
     // Совпавшие exec-навыки исполняются здесь же — до отправки запроса модели;
     // файлы из их stdout (контракт ATTACH) доедут до ответного хода.
     let skills_snapshot = ctx.skills.snapshot(&ctx.cfg.skills_path);
-    let sender_is_admin = ctx.cfg.admin_user_id.is_some() && sender_uid == ctx.cfg.admin_user_id;
+    let sender_is_admin = is_admin_sender(ctx, &msg);
     let injection = skills::injection_block(
         &ctx.cfg,
         &tx.skills,
@@ -1308,6 +1331,19 @@ fn detect_media_kind(msg: &Message) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Критерий «отправитель — админ» для видимости навыков: один на весь ход
+/// (нужен и media-ветке [21.5] при отказе файла, и сборке блока [22]).
+fn is_admin_sender(ctx: &Ctx, msg: &Message) -> bool {
+    matches!((ctx.cfg.admin_user_id, msg.from.as_ref()), (Some(admin), Some(u)) if u.id.0 as i64 == admin)
+}
+
+/// Есть ли чем обработать отказанный файл: матчится хотя бы один навык тем же
+/// критерием, что и injection_block (снимок из кэша — дешёвый fingerprint).
+fn skills_can_handle(ctx: &Ctx, text: &str, is_admin: bool) -> bool {
+    let snap = ctx.skills.snapshot(&ctx.cfg.skills_path);
+    !skills::matched(&snap, text, is_admin).is_empty()
 }
 
 #[cfg(test)]
