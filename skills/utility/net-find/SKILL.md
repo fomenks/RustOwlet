@@ -62,7 +62,7 @@ name=${url##*/}; name=${name%%\?*}
 name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9._-' | cut -c1-80)
 case "$name" in ''|.*|*.) name="nahodka";; esac
 out="$SYCH_OUT_DIR/$name"
-if ! curl -4 -fLs --max-time 10 --max-filesize 52428800 -o "$out" "$url"; then
+if ! curl -4 -fLs --proto-redir =https --max-time 10 --max-filesize 52428800 -o "$out" "$url"; then
   rm -f "$out"
   echo "ничего не нашлось: файл с $src не скачался (запрос «$q»)"
   exit 0
