@@ -57,6 +57,15 @@ impl MockLlm {
             .filter(|r| r.role.as_str() == role)
             .count()
     }
+
+    /// Задать сценарий роли после сборки (динамические строки — пути к файлам
+    /// песочницы — в статические срезы `new` не затолкать).
+    fn preset(&self, role: &str, answers: &[String]) {
+        self.script
+            .lock()
+            .unwrap()
+            .insert(role.to_string(), answers.iter().cloned().collect());
+    }
 }
 
 impl Llm for MockLlm {
@@ -95,6 +104,8 @@ fn seeded_rng() -> Arc<Mutex<rand::rngs::StdRng>> {
 struct MockTg {
     sent: Mutex<Vec<OutMsg>>,
     media: Mutex<Vec<OutMedia>>,
+    /// Файлы «на скачивание»: file_id → байты (медиа-ветка [21.5] с inbox).
+    files: Mutex<HashMap<String, Vec<u8>>>,
     typing_calls: AtomicUsize,
     next_id: AtomicI64,
     reactions: Mutex<Vec<(i64, i64, String)>>,
@@ -106,6 +117,7 @@ impl MockTg {
         Arc::new(Self {
             sent: Mutex::new(Vec::new()),
             media: Mutex::new(Vec::new()),
+            files: Mutex::new(HashMap::new()),
             typing_calls: AtomicUsize::new(0),
             next_id: AtomicI64::new(5000),
             reactions: Mutex::new(Vec::new()),
@@ -117,14 +129,16 @@ impl MockTg {
         self.sent.lock().unwrap().iter().map(|m| m.text.clone()).collect()
     }
 
+    /// Положить файл, который fetch_file отдаст по file_id (входящее медиа).
+    fn with_file(self: &Arc<Self>, file_id: &str, bytes: &[u8]) {
+        self.files.lock().unwrap().insert(file_id.to_string(), bytes.to_vec());
+    }
+
     /// Перехваченные медиа (контракт ATTACH): вид, имя, подпись и байты.
-    /// Аксессоры подключит сценарный тест B/C — до них не используются.
-    #[allow(dead_code)]
     fn media(&self) -> Vec<OutMedia> {
         self.media.lock().unwrap().clone()
     }
 
-    #[allow(dead_code)]
     fn media_kinds(&self) -> Vec<MediaKind> {
         self.media().iter().map(|m| m.kind).collect()
     }
@@ -144,10 +158,16 @@ impl TgSender for MockTg {
         })
     }
 
-    fn fetch_file(self: Arc<Self>, _file_id: String, _max_bytes: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
-        // Медиа в интеграционных тестах эмулируется на unit-уровне (media.rs);
-        // здесь fetch_file не вызывается ни в одном сценарии.
-        Box::pin(async { anyhow::bail!("в MockTg файлов нет") })
+    fn fetch_file(self: Arc<Self>, file_id: String, _max_bytes: u64) -> BoxFuture<anyhow::Result<Vec<u8>>> {
+        // Медиа в интеграционных сценариях задаётся через with_file; прочее —
+        // честная ошибка скачивания (ветка MediaFlow::Failed).
+        let found = self.files.lock().unwrap().get(&file_id).cloned();
+        Box::pin(async move {
+            match found {
+                Some(b) => Ok(b),
+                None => anyhow::bail!("в MockTg файла {file_id} нет"),
+            }
+        })
     }
 
     fn set_reaction(self: Arc<Self>, chat_id: i64, message_id: i64, emoji: String) -> BoxFuture<anyhow::Result<()>> {
@@ -1298,4 +1318,204 @@ async fn m5_reader_cache_serves_without_network_or_llm() {
     assert!(asked.user.contains("26–60 Гц"), "выжимка в промпте");
     assert!(tg.texts()[0].contains("26"), "ответ: {:?}", tg.texts());
     ctx.store.shutdown().await;
+}
+
+// ================= Исходящее медиа: контракт ATTACH (приёмка M6) =================
+
+/// Фикстуры репо из tests/fixtures/ (генерация — комментарий в самом конце
+/// файла): /tmp для них не используем, перезагрузка стирает, а приёмка
+/// обязана воспроизводиться с чистого клона.
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_string() + name)
+        .unwrap_or_else(|e| panic!("фикстура tests/fixtures/{name} обязана лежать в репо: {e}"))
+}
+
+/// Сообщение с документом + текстовым обращением. Важно: Telegram несёт текст
+/// медиа-сообщения в `caption` (у teloxide `text()` при вложении — None),
+/// конвейер читает `msg.text().or(msg.caption())` — синтетика обязана так же.
+fn doc_msg(message_id: i64, text: &str, file_id: &str, name: &str, mime: &str, size: u64) -> Message {
+    msg(json!({
+        "message_id": message_id,
+        "date": Utc::now().timestamp(),
+        "chat": chat_group(),
+        "from": user(7),
+        "caption": text,
+        "document": {
+            "file_id": file_id,
+            "file_unique_id": format!("u{file_id}"),
+            "file_name": name,
+            "mime_type": mime,
+            // В Bot API размер документа — `file_size`; без него teloxide
+            // подставляет u32::MAX, и конвейер честно отклоняет «гигант».
+            "file_size": size,
+        },
+    }))
+}
+
+/// Конвейер с изолированным data-каталогом: БД, inbox/ и media-out/ лежат в
+/// одной временной песочнице — родитель db_path и есть allowlist-корень attach.
+async fn mk_ctx_data(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> (Arc<Ctx>, PathBuf) {
+    let data = std::env::temp_dir().join(format!("sych-it-data-{}-{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(data.join("skills")).unwrap();
+    let path = data.join("sych.db");
+    let store = Store::open(&path, chrono_tz::Europe::Moscow).await.expect("временная БД");
+    let mut cfg = test_config(path, 0.0);
+    cfg.skills_path = data.join("skills");
+    let ctx = Arc::new(Ctx {
+        cfg: Arc::new(cfg),
+        store,
+        llm,
+        tg,
+        bot_user_id: BOT_ID,
+        http: reqwest::Client::new(),
+        answers: std::sync::atomic::AtomicU64::new(0),
+        rng: seeded_rng(),
+        skills: sych_rs::skills::SkillCache::new(),
+        texts: Arc::new(sych_rs::texts::TextCache::load(std::path::Path::new("config/texts.toml")).expect("texts для тестов")),
+        live: sych_rs::sources::builtin_arc(),
+    });
+    (ctx, data)
+}
+
+/// §1б/§4: маркер `[[ATTACH:]]` в выводе модели — в ленту и чат идёт чистый
+/// текст, досмотренный файл у следом (caption — текст, только первому).
+#[tokio::test]
+async fn attach_model_marker_delivers_clean_text_and_photo() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data("att-model", llm.clone(), tg.clone()).await;
+    // Файл в песочнице вывода (media-out — внутри data-корня) — законный аттач.
+    std::fs::create_dir_all(data.join("media-out")).unwrap();
+    let png = data.join("media-out/shot.png");
+    std::fs::write(&png, fixture("red_circle.png")).unwrap();
+    llm.preset("answer", &[format!("Держи, красота. [[ATTACH:{}]]", png.display())]);
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч покажи картинку")).await;
+
+    let texts = tg.texts();
+    assert_eq!(texts, vec!["Держи, красота."], "маркер не течёт в чат: {texts:?}");
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "файл обязан уйти: {media:?}");
+    assert_eq!(media[0].kind, MediaKind::Photo);
+    assert_eq!(media[0].name.as_deref(), Some("shot.png"));
+    assert_eq!(media[0].bytes, fixture("red_circle.png"), "байты идут из памяти дословно");
+    assert_eq!(media[0].caption.as_deref(), Some("Держи, красота."), "caption — текст ответа");
+    assert_eq!(media[0].chat_id, -1001);
+    assert_eq!(media[0].reply_to, Some(1));
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// §2/§6: маркер из LLM-вывода недоверенный — файл вне allowlist-корней
+/// отклоняется in-character, текст ответа при этом не роняется, медиа нет.
+#[tokio::test]
+async fn attach_outside_allowlist_denied_in_character() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data("att-deny", llm.clone(), tg.clone()).await;
+    llm.preset("answer", &["Сейчас, братан. [[ATTACH:/etc/hostname]]".to_string()]);
+
+    // Формулировка без «кинь»-подстроки: монетка-триггер («…кинь…») ловит и «скинь».
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч покажи системный файл")).await;
+
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 2, "чистый текст + отказная строка: {texts:?}");
+    assert_eq!(texts[0], "Сейчас, братан.", "ответ не испорчен битым маркером");
+    assert!(texts[1].contains("hostname") && texts[1].contains("🚫"), "отказ в характере: {}", texts[1]);
+    assert!(tg.media().is_empty(), "файл вне песочницы не уходит");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Приёмка лид-брифа (round-trip): входящий документ + триггер exec-навыка →
+/// навык видит файл через SYCH_INBOX_FILE, пишет вывод в SYCH_OUT_DIR, печатает
+/// маркеры → MockTg получает исходящие документы, в промпте — чистый stdout.
+#[tokio::test]
+async fn attach_roundtrip_incoming_document_through_exec_skill() {
+    let incoming = "первая строчка\nвторая\n".as_bytes().to_vec();
+    let llm = MockLlm::new(&[("answer", &["Готово, держи файлы."])]);
+    let tg = MockTg::new();
+    tg.with_file("d5", &incoming);
+    let (ctx, data) = mk_ctx_data("att-round", llm.clone(), tg.clone()).await;
+    plant_skill(
+        &data.join("skills"),
+        "tools/attachround",
+        r#"---
+name: attachround
+description: вернёт копию входящего файла и приложит отчёт
+trigger: пришли копию
+exec: true
+---
+Используй вывод команд ниже.
+```bash
+printf 'входящий файл %s байт\n' "$(wc -c < "$SYCH_INBOX_FILE")"
+cp "$SYCH_INBOX_FILE" "$SYCH_OUT_DIR/copy-incoming.txt"
+printf '%%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%%%EOF\n' > "$SYCH_OUT_DIR/report.pdf"
+printf 'готово [[ATTACH:%s]]\n[[ATTACH:%s]]\n' "$SYCH_OUT_DIR/copy-incoming.txt" "$SYCH_OUT_DIR/report.pdf"
+```
+"#,
+    );
+
+    pipeline::process_message(
+        ctx.clone(),
+        doc_msg(5, "сыч пришли копию", "d5", "zametki.txt", "text/plain", incoming.len() as u64),
+    )
+    .await;
+
+    // Входящий файл сохранён в inbox ДО навыков (§3) — навык читал его ногами.
+    let inbox = data.join("inbox/-1001/5-zametki.txt");
+    assert_eq!(std::fs::read(&inbox).unwrap(), incoming, "копия в inbox совпадает с входящим");
+    // Промпт: 📥-строка с путём, чистый stdout навыка, 📎-нота, маркеров нет.
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться");
+    assert!(asked.user.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="), "секция выполнения в промпте");
+    assert!(asked.user.contains(&inbox.display().to_string()), "📥 путь входящего файла в блоке");
+    assert!(asked.user.contains(&format!("входящий файл {} байт", incoming.len())), "SYCH_INBOX_FILE живой: {}", asked.user);
+    assert!(asked.user.contains("📎 2 файл(ов) будут приложены"), "{:?}", tg.texts());
+    let sec = asked.user.split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===").nth(1).unwrap();
+    assert!(!sec.contains("copy-incoming.txt]]") && !sec.contains("report.pdf]]"), "маркеры вырезаны из stdout: {sec}");
+    // Чат: чистый текст + два документа (копия входящего и сгенерированный pdf).
+    assert_eq!(tg.texts(), vec!["Готово, держи файлы."], "никаких отказов/маркеров: {:?}", tg.texts());
+    let media = tg.media();
+    assert_eq!(media.len(), 2, "{media:?}");
+    assert_eq!(tg.media_kinds(), vec![MediaKind::Document, MediaKind::Document]);
+    assert_eq!(media[0].name.as_deref(), Some("copy-incoming.txt"));
+    assert_eq!(media[0].bytes, incoming, "копия входящего файла байт в байт");
+    assert!(media[1].bytes.starts_with(b"%PDF-"), "отчёт — документ с pdf-магиком");
+    assert_eq!(media[0].caption.as_deref(), Some("Готово, держи файлы."));
+    assert_eq!(media[1].caption, None, "caption не дублируется на второй файл");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// §3: pdf модель не варивает (честный отказ in-character), но входящий файл
+/// всё равно сохранён в inbox — exec-навык сможет разобрать его руками.
+#[tokio::test]
+async fn attach_incoming_pdf_rejected_but_saved_to_inbox() {
+    let pdf = fixture("tiny.pdf");
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    tg.with_file("d7", &pdf);
+    let (ctx, data) = mk_ctx_data("att-pdf-in", llm.clone(), tg.clone()).await;
+
+    pipeline::process_message(
+        ctx.clone(),
+        doc_msg(7, "сыч разбери pdf", "d7", "tiny.pdf", "application/pdf", pdf.len() as u64),
+    )
+    .await;
+
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 1, "только отказ in-character: {texts:?}");
+    assert!(texts[0].contains("🗿") && texts[0].contains("application/pdf"), "{texts:?}");
+    assert_eq!(llm.count_asked("answer"), 0, "на отказе модель не зовётся");
+    assert!(tg.media().is_empty(), "входящее — не исходящее");
+    let inbox = data.join("inbox/-1001/7-tiny.pdf");
+    assert_eq!(std::fs::read(&inbox).unwrap(), pdf, "pdf лежит в inbox для навыков");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
 }

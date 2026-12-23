@@ -585,8 +585,19 @@ mod tests {
 
     // ---------- живые vision-доказательства (протокол §1c/§1e) ----------
 
+    /// Фикстуры репо (tests/fixtures/) — бинарники в git, рецепт перегенерации
+    /// в tests/fixtures/README.md: /tmp не используем, перезагрузка машины
+    /// стирает артефакты, а live-доказательства должны переживать её сами.
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name),
+        )
+        .unwrap_or_else(|e| panic!("фикстура tests/fixtures/{name} обязана лежать в репо: {e}"))
+    }
+
     /// Прогон: `set -a; . ./.env; set +a; cargo test --lib live_vision -- --ignored --nocapture`.
-    /// Красный круг 64×64 и 1-секундное testsrc-видео из протокола §1.
     async fn real_llm_ctx(tag: &str) -> (Arc<dyn crate::llm::Llm>, crate::config::Config, Store) {
         let cfg = crate::config::Config::from_env().expect(".env должен быть загружен");
         let pins = crate::net::parse_pins(&cfg.ip_pins).unwrap();
@@ -604,7 +615,7 @@ mod tests {
     #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
     async fn live_vision_photo_red_circle() {
         let (llm, cfg, store) = real_llm_ctx("vision-photo").await;
-        let bytes = std::fs::read("/tmp/opencode/probe/red_circle.png").unwrap();
+        let bytes = fixture("red_circle.png");
         let Prepared::Vision { part, .. } = prepare("photo", "image/png", bytes.len() as u64, false, None, &bytes, &chat()).unwrap() else {
             panic!("png обязан стать vision-частью");
         };
@@ -632,7 +643,7 @@ mod tests {
     #[ignore = "живой LLM-вызов; прогонять вручную флагом --ignored"]
     async fn live_vision_video_probe() {
         let (llm, cfg, store) = real_llm_ctx("vision-video").await;
-        let bytes = std::fs::read("/tmp/opencode/probe/probe.mp4").unwrap();
+        let bytes = fixture("probe.mp4");
         let Prepared::Vision { part, .. } = prepare("video", "video/mp4", bytes.len() as u64, false, None, &bytes, &chat()).unwrap() else {
             panic!("mp4 обязан стать video_url-частью");
         };

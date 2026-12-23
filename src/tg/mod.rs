@@ -220,6 +220,8 @@ impl TgSender for TgSenderImpl {
             // multipart тащит сам teloxide-core через reqwest.
             let name =
                 m.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| default_media_name(m.kind));
+            // Копия имени — для лога: file_name забирает String себе ('static).
+            let shown = name.clone();
             let file = teloxide::types::InputFile::memory(m.bytes).file_name(name);
             let chat = ChatId(m.chat_id);
             // У каждого Send* свой тип запроса, поэтому общие сеттеры — макросом.
@@ -237,7 +239,15 @@ impl TgSender for TgSenderImpl {
                     if let Some(r) = m.reply_to {
                         req = req.reply_parameters(ReplyParameters::new(MessageId(r as i32)));
                     }
-                    req.await.map(|_| ()).with_context(|| $what.to_string())
+                    // Bot API всегда возвращает доставленное сообщение — заводим
+                    // его id в info-лог: по нему проверяют приёмку live-тесты
+                    // (--ignored) и разбирают инциденты «долетело/не долетело».
+                    let sent = req.await.with_context(|| $what.to_string())?;
+                    tracing::info!(
+                        "медиа {:?} «{shown}» доставлено в чат {}, message_id={}",
+                        m.kind, m.chat_id, sent.id.0
+                    );
+                    Ok::<(), anyhow::Error>(())
                 }};
             }
             match m.kind {
