@@ -17,6 +17,13 @@ pub const DEFAULT_FIND_DDG_BASE: &str = "https://duckduckgo.com";
 /// База MediaWiki-API Викисклада — каталожный фолбэк навыка «net-find».
 pub const DEFAULT_FIND_BASE: &str = "https://commons.wikimedia.org/w/api.php";
 
+/// Цепочка безключевых источников навыка «net-find» (ROTATION, замер
+/// 23.12.2026): DDG (антибот 202 — пускай будет, но не вечно первым),
+/// Openverse (анонимный JSON 200), Bing (скрейп murl), Викисклад — всегда
+/// последний гарант. Разделители — пробелы/запятые; неизвестные имена навык
+/// тихо пропускает; qwant/ecosia при замере дали 403 — в цепочку не брать.
+pub const DEFAULT_FIND_SOURCES: &str = "ddg openverse bing commons";
+
 /// Уровень `reasoning_effort` для LLM-вызовов (протокол §1b/В.3: "none" обнуляет reasoning).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
@@ -134,8 +141,18 @@ pub struct Config {
     /// и картинки (`GET <base>/i.js`); пусто — навык пропускает DDG-ветку.
     pub find_ddg_base: String,
     /// База MediaWiki-API Викисклада — каталожная ветка навыка net-find
-    /// (generator=search + imageinfo), фолбэк после DDG.
+    /// (generator=search + imageinfo), финальный гарант цепочки источников.
     pub find_base: String,
+    /// Порядок источников цепочки net-find (ROTATION с раскачкой старта):
+    /// список имён ddg/openverse/bing/commons через пробел/запятую;
+    /// неизвестные имена навык тихо пропускает, Викисклад остаётся гарантом
+    /// даже вычеркнутым. Тесты подставляют короткий список, чтобы офлайн-
+    /// контур не дёргал боевые базы Openverse/Bing.
+    pub find_sources: String,
+    /// Тестовая заглушка цепочки: непустой URL перетягивает все базы
+    /// net-find на одну локальную точку; в бою пусто (лишних knobs под
+    /// каждый источник не заводим — замер 23.12.2026).
+    pub find_stub: String,
     /// Рефлекс делать на каждом N-м ответе (защита бюджета, риск §13.8); 1 = каждый.
     pub reflex_every: u64,
     /// Имя systemd-юнита для /restart (M3); вне systemd команда честно отказывает.
@@ -287,12 +304,15 @@ impl Config {
             search_wiki_base: get_opt_str("SYCH_SEARCH_WIKI_BASE", "https://ru.wikipedia.org")
                 .trim_end_matches('/')
                 .to_string(),
-            // net-find: DDG-first с Commons-фолбэком; оба knob'а переопределяются
-            // на локальную заглушку в интеграционных тестах.
+            // net-find: цепочка ROTATION безключевых источников; базы и список
+            // переопределяются на локальную заглушку в интеграционных тестах
+            // (SYCH_FIND_STUB перетягивает все базы, find_sources сужает цепочку).
             find_ddg_base: get_opt_str("SYCH_DDG_BASE", DEFAULT_FIND_DDG_BASE)
                 .trim_end_matches('/')
                 .to_string(),
             find_base: get_opt_str("SYCH_FIND_BASE", DEFAULT_FIND_BASE),
+            find_sources: get_opt_str("SYCH_FIND_SOURCES", DEFAULT_FIND_SOURCES),
+            find_stub: get_opt_str("SYCH_FIND_STUB", ""),
             reflex_every: get_parsed("SYCH_REFLEX_EVERY", 1u64, ">=1")?.max(1),
             systemd_unit: get_opt_str("SYCH_SYSTEMD_UNIT", "sych-rs"),
             restart_cmd: get_opt_str("SYCH_RESTART_CMD", ""),
@@ -352,6 +372,8 @@ impl Config {
             // подставляют локальные заглушки явно, остальные их не дёргают.
             find_ddg_base: DEFAULT_FIND_DDG_BASE.into(),
             find_base: DEFAULT_FIND_BASE.into(),
+            find_sources: DEFAULT_FIND_SOURCES.into(),
+            find_stub: String::new(),
             reflex_every: 1,
             systemd_unit: "sych-rs-test".into(),
             restart_cmd: String::new(),

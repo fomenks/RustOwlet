@@ -288,8 +288,12 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         search_wiki_base: "https://ru.wikipedia.org".into(),
         // Базы net-find: боевые дефолты; сценарии net-find подставляют
         // локальную заглушку явно (офлайн-контур, сеть в тестах не нужна).
+        // Цепочку источников сценарии сужают под свои заглушки, иначе
+        // ротация дёрнет боевые Openverse/Bing.
         find_ddg_base: sych_rs::config::DEFAULT_FIND_DDG_BASE.into(),
         find_base: sych_rs::config::DEFAULT_FIND_BASE.into(),
+        find_sources: sych_rs::config::DEFAULT_FIND_SOURCES.into(),
+        find_stub: String::new(),
         reflex_every: 1,
         systemd_unit: "sych-rs-it".into(),
         restart_cmd: String::new(),
@@ -1704,6 +1708,9 @@ async fn net_find_ddg_attaches_photo_from_stub() {
     let (ctx, data) = mk_ctx_data_tuned("netfind-ddg", llm.clone(), tg.clone(), |cfg| {
         cfg.find_ddg_base = format!("http://{addr}");
         cfg.find_base = format!("http://{addr}/w/api.php");
+        // Офлайн-контур: цепочка сужена до двух заглушённых баз, боевые
+        // Openverse/Bing не дёргаются; свежий каталог → старт ротации с DDG.
+        cfg.find_sources = "ddg commons".into();
     })
     .await;
     plant_net_find(&data.join("skills"));
@@ -1748,6 +1755,9 @@ async fn net_find_falls_back_to_commons_when_ddg_500() {
     let (ctx, data) = mk_ctx_data_tuned("netfind-fb", llm.clone(), tg.clone(), |cfg| {
         cfg.find_ddg_base = format!("http://{addr}");
         cfg.find_base = format!("http://{addr}/w/api.php");
+        // Тот же офлайн-контур: DDG-заглушка даёт 500 на i.js, цепочка
+        // уезжает на заглушённый Викисклад, боевые базы не трогаем.
+        cfg.find_sources = "ddg commons".into();
     })
     .await;
     plant_net_find(&data.join("skills"));
@@ -1789,6 +1799,10 @@ async fn net_find_honest_message_when_all_sources_dead() {
     let (ctx, data) = mk_ctx_data_tuned("netfind-dead", llm.clone(), tg.clone(), |cfg| {
         cfg.find_ddg_base = format!("http://{addr}");
         cfg.find_base = format!("http://{addr}/w/api.php");
+        // Обе заглушённые базы мертвы; боевые Openverse/Bing в офлайн-контуре
+        // трогать нельзя — цепочка сужена (полный exhaust четырёх крыт
+        // отдельным тестом на SYCH_FIND_STUB).
+        cfg.find_sources = "ddg commons".into();
     })
     .await;
     plant_net_find(&data.join("skills"));
@@ -1813,6 +1827,287 @@ async fn net_find_honest_message_when_all_sources_dead() {
         .to_string();
     assert!(sec.contains("ничего не нашлось по запросу «реформу»"), "честная строка навыка: {sec}");
     assert!(sec.contains("(выход 0)"), "навык не роняет ход: {sec}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Заглушка цепочки ROTATION: путь различает источники (`/?`+`/i.js` — ddg,
+/// `/ov/…` — openverse, `/bing/…` — bing, `/w/api.php` — commons), сценарии
+/// выставляют ей в пару SYCH_FIND_STUB — боевые базы не дёргаются вообще.
+/// Режимы: ov — живой Openverse (прямой файл в results[].url, thumbnail —
+/// ловушка для жадного парсера); ov_retry — три URL (дохлый, не-картинка,
+/// живой); bing — страница с murl в HTML-сущностях (и decoy-полем);
+/// commons_alive — живой Викисклад при мёртвых остальных. Все запросы
+/// логируются: по порядку видно, с какого источника стартовала ротация.
+fn spawn_chain_stub(mode: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let req_out = requests.clone();
+    let png = fixture("red_circle.png");
+    let base = addr.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            req_out.lock().unwrap().push(path.clone());
+            let p = path.split('?').next().unwrap_or("/").to_string();
+            // Тела — как у боевых источников: Openverse — компактный JSON с
+            // «url»/«thumbnail»; Bing — murl&quot;:&quot;URL&quot; внутри
+            // скрипта, decoy exprUrl обязан остаться нетронутым.
+            let (code, body): (u16, Vec<u8>) = match mode {
+                "ov" if p == "/ov/v1/images/" => (200, format!(
+                    "{{\"result_count\":2,\"results\":[{{\"url\":\"http://{base}/ov/kot-ov.png\",\"thumbnail\":\"http://{base}/ov/thumb-no.png\"}},{{\"url\":\"http://{base}/ov/dva-ov.png\",\"thumbnail\":\"http://{base}/ov/thumb2-no.png\"}}]}}"
+                ).into_bytes()),
+                "ov" if p.starts_with("/ov/") => (200, png.clone()),
+                "ov_retry" if p == "/ov/v1/images/" => (200, format!(
+                    "{{\"results\":[{{\"url\":\"http://{base}/ov/bad.png\"}},{{\"url\":\"http://{base}/ov/fake.html\"}},{{\"url\":\"http://{base}/ov/good.png\"}}]}}"
+                ).into_bytes()),
+                "ov_retry" if p == "/ov/fake.html" => (200, b"<html><body>not an image</body></html>".to_vec()),
+                "ov_retry" if p == "/ov/good.png" => (200, png.clone()),
+                "bing" if p == "/bing/images/search" => (200, format!(
+                    "<html><body><script>{{\"subobj\":{{\"murl&quot;:&quot;http://{base}/bing/kot-bing.png&quot;,\"exprUrl&quot;:&quot;http://{base}/bing/decoy.png&amp;pid=15.1&quot;}}}}</script></body></html>"
+                ).into_bytes()),
+                "bing" if p.starts_with("/bing/") => (200, png.clone()),
+                "commons_alive" if p == "/w/api.php" => (200, format!(
+                    "{{\"query\":{{\"pages\":{{\"9\":{{\"title\":\"File:Kot.png\",\"imageinfo\":[{{\"url\":\"http://{base}/commons/kot.png\",\"mime\":\"image/png\"}}]}}}}}}}}"
+                ).into_bytes()),
+                "commons_alive" if p == "/commons/kot.png" => (200, png.clone()),
+                _ => (500, "заглушка не знает такого пути".as_bytes().to_vec()),
+            };
+            let head = format!(
+                "HTTP/1.1 {code} St\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    (addr, requests)
+}
+
+/// Вытащить секцию выполнения из промпта answer-вызова.
+fn exec_section_of(llm: &MockLlm) -> String {
+    llm.asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться")
+        .user
+        .split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===")
+        .nth(1)
+        .expect("секция выполнения")
+        .to_string()
+}
+
+/// Парсер Openverse: каталожный JSON с results[].url через весь конвейер —
+/// «взял с Openverse», файл байт-в-байт, thumbnail-ловушка и commons не
+/// тронуты. Крытьё bash-парсера интеграцией: юнитом его не вынести.
+#[tokio::test]
+async fn net_find_openverse_attaches_photo_from_stub() {
+    let (addr, paths) = spawn_chain_stub("ov");
+    let llm = MockLlm::new(&[("answer", &["Держи кота."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-ov", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_sources = "openverse".into();
+        cfg.find_stub = format!("http://{addr}");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку кота в интернете")).await;
+
+    assert_eq!(tg.texts(), vec!["Держи кота."], "{:?}", tg.texts());
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "Openverse обязан донести файл: {media:?}");
+    assert_eq!(media[0].kind, MediaKind::Photo);
+    assert_eq!(media[0].name.as_deref(), Some("kot-ov.png"));
+    assert_eq!(media[0].bytes, fixture("red_circle.png"), "байты PNG доехали целыми");
+    let sec = exec_section_of(&llm);
+    assert!(sec.contains("взял с Openverse"), "отчёт указывает источник: {sec}");
+    assert!(!sec.contains("[[ATTACH"), "маркер обязан быть вырезан: {sec}");
+    let seen = paths.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.starts_with("/ov/v1/images/")), "каталог дёрнут: {seen:?}");
+    assert!(!seen.iter().any(|p| p.contains("thumb")), "thumbnail — не находка: {seen:?}");
+    assert!(!seen.iter().any(|p| p.starts_with("/w/api.php")), "при живом Openverse и commons не нужен: {seen:?}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Парсер Bing: страница скрейпа отдаёт murl в HTML-сущностях
+/// (murl&quot;:&quot;URL&quot;) — навык разворачивает сущности и зовёт
+/// ровно murl, decoy-поле exprUrl остаётся нетронутым.
+#[tokio::test]
+async fn net_find_bing_attaches_photo_from_murl_entities() {
+    let (addr, paths) = spawn_chain_stub("bing");
+    let llm = MockLlm::new(&[("answer", &["Держи кота."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-bing", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_sources = "bing".into();
+        cfg.find_stub = format!("http://{addr}");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч покажи фото кота")).await;
+
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "Bing обязан донести файл: {media:?}");
+    assert_eq!(media[0].kind, MediaKind::Photo);
+    assert_eq!(media[0].name.as_deref(), Some("kot-bing.png"));
+    assert_eq!(media[0].bytes, fixture("red_circle.png"));
+    let sec = exec_section_of(&llm);
+    assert!(sec.contains("взял с Bing"), "отчёт указывает источник: {sec}");
+    let seen = paths.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.starts_with("/bing/images/search")), "скрейп дёрнут: {seen:?}");
+    assert!(!seen.iter().any(|p| p.contains("decoy")), "exprUrl мимо парсера: {seen:?}");
+    assert!(!seen.iter().any(|p| p.starts_with("/w/api.php")), "при живом Bing commons не нужен: {seen:?}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Ротация со счётчиком: два прогона в одной песочнице стартуют с разных
+/// источников (файл-счётчик media-out/rot). Первый прогон долбится в
+/// мёртвый DDG и доезжает до commons; второй обязан начать с commons и
+/// DDG не трогать вообще.
+#[tokio::test]
+async fn net_find_rotation_starts_next_run_from_other_source() {
+    let (addr, paths) = spawn_chain_stub("commons_alive");
+    let llm = MockLlm::new(&[("answer", &["Держи.", "И снова держи."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-rot", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_sources = "ddg commons".into();
+        cfg.find_stub = format!("http://{addr}");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку кота")).await;
+    let mark = paths.lock().unwrap().len();
+    pipeline::process_message(ctx.clone(), text_msg(2, "сыч найди картинку кота")).await;
+
+    let media = tg.media();
+    assert_eq!(media.len(), 2, "оба прогона принесли файл: {media:?}");
+    assert!(media.iter().all(|m| m.name.as_deref() == Some("kot.png")), "{media:?}");
+    let seen = paths.lock().unwrap().clone();
+    assert!(seen[..mark].iter().any(|p| p.starts_with("/?q=")), "прогон 1 стартовал с DDG: {seen:?}");
+    assert!(seen[..mark].iter().any(|p| p.starts_with("/w/api.php")), "после осечки — commons: {seen:?}");
+    assert!(
+        !seen[mark..].iter().any(|p| p.starts_with("/?") || p.starts_with("/i.js")),
+        "прогон 2 обязан стартовать с другого источника (не DDG): {:?}",
+        &seen[mark..]
+    );
+    assert!(seen[mark..].iter().any(|p| p.starts_with("/w/api.php")), "прогон 2 на commons: {:?}", &seen[mark..]);
+    // Счётчик живёт в песочнице вывода и шуршит тихо (сам файл — не аттач).
+    let rot = std::fs::read_to_string(data.join("media-out/rot")).expect("счётчик ротации в SYCH_OUT_DIR");
+    assert_eq!(rot.trim(), "2", "по одному шагу на прогон");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Exhaust всей боевой цепочки: все четыре источника на заглушке отвечают
+/// 500 (включая commons-гаранта) — навык трогает каждый, печатает прежнюю
+/// честную строку и exit 0; медиа нет.
+#[tokio::test]
+async fn net_find_exhaust_all_sources_honest_message() {
+    let (addr, paths) = spawn_net_stub("dead"); // 500 на любой путь
+    let llm = MockLlm::new(&[("answer", &["Не нашёл, уточни запрос."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-exhaust", llm.clone(), tg.clone(), |cfg| {
+        // Источники — боевой дефолт (все четыре), все базы на заглушке.
+        cfg.find_stub = format!("http://{addr}");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку лисы")).await;
+
+    assert_eq!(tg.texts(), vec!["Не нашёл, уточни запрос."], "{:?}", tg.texts());
+    assert!(tg.media().is_empty(), "на мёртвой цепочке медиа не бывает");
+    let sec = exec_section_of(&llm);
+    assert!(sec.contains("ничего не нашлось по запросу «лисы»"), "честная строка навыка: {sec}");
+    assert!(sec.contains("(выход 0)"), "навык не роняет ход: {sec}");
+    let seen = paths.lock().unwrap().clone();
+    for (what, pref) in [
+        ("ddg", "/?q="),
+        ("openverse", "/ov/v1/images/"),
+        ("bing", "/bing/images/search"),
+        ("commons", "/w/api.php"),
+    ] {
+        assert!(seen.iter().any(|p| p.starts_with(pref)), "цепочка обязана тронуть {what}: {seen:?}");
+    }
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Викисклад — финальный гарант даже вычеркнутым: список «ddg» без commons,
+/// DDG мёртв — навык всё равно доезжает до заглушённого Викисклада.
+#[tokio::test]
+async fn net_find_commons_guard_survives_removal_from_list() {
+    let (addr, paths) = spawn_chain_stub("commons_alive");
+    let llm = MockLlm::new(&[("answer", &["Держи."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-guard", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_sources = "ddg".into(); // commons здесь вычеркнут
+        cfg.find_stub = format!("http://{addr}");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч пришли файл про реформу")).await;
+
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "вычеркнутый commons обязан остаться гарантом: {media:?}");
+    assert_eq!(media[0].name.as_deref(), Some("kot.png"));
+    let sec = exec_section_of(&llm);
+    assert!(sec.contains("взял с Викисклад"), "гарант в отчёте: {sec}");
+    let seen = paths.lock().unwrap().clone();
+    assert!(!seen.iter().any(|p| p.starts_with("/ov/") || p.starts_with("/bing/")),
+        "вне списка источники не дёргаются: {seen:?}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// На источнике пробуем до трёх прямых URL: дохлый (500) и не-картинка
+/// (html 200) отваливаются по стражам скачки, живая картинка с третьего URL
+/// доезжает, мусор в песочнице не остаётся.
+#[tokio::test]
+async fn net_find_tries_next_urls_on_dead_and_non_image() {
+    let (addr, paths) = spawn_chain_stub("ov_retry");
+    let llm = MockLlm::new(&[("answer", &["Держи кота."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-retry", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_sources = "openverse".into();
+        cfg.find_stub = format!("http://{addr}");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку кота")).await;
+
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "находка — третий URL: {media:?}");
+    assert_eq!(media[0].name.as_deref(), Some("good.png"));
+    assert_eq!(media[0].bytes, fixture("red_circle.png"));
+    let sec = exec_section_of(&llm);
+    assert!(sec.contains("взял с Openverse"), "отчёт указывает источник: {sec}");
+    let seen = paths.lock().unwrap().clone();
+    let fetched: Vec<&str> = seen
+        .iter()
+        .filter(|p| p.starts_with("/ov/") && !p.contains("images"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(fetched, vec!["/ov/bad.png", "/ov/fake.html", "/ov/good.png"], "порядок попыток на источнике");
+    let left: Vec<String> = std::fs::read_dir(data.join("media-out"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "rot")
+        .collect();
+    assert_eq!(left, vec!["good.png".to_string()], "дохлые и не-картинки снесены: {left:?}");
     ctx.store.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -1865,6 +2160,8 @@ fn live_photo_mime(bytes: &[u8]) -> Option<&'static str> {
 
 /// Один прогон боевого net-find через весь конвейер: DDG-база аргументом
 /// (боевая или заведомо мёртвая для проверки фолбэка), Commons — дефолт.
+/// Цепочка сужена до «ddg commons» — этот прогон крылит именно DDG→Commons,
+/// ротацию по четырём источникам принимает live-тест цепочки ниже.
 /// Ok — находка (источник из stdout навыка, имя, байты); Err — причина
 /// отсутствия файла: Commons транзитно отвечает cirrussearch-too-busy
 /// (HTTP 200 + error-JSON), навык честно печатает «ничего не нашлось» —
@@ -1875,7 +2172,8 @@ async fn live_net_find_attempt(tag: &str, ddg_base: &str) -> Result<(String, Str
     let (ctx, data) = mk_ctx_data_tuned(tag, llm.clone(), tg.clone(), |cfg| {
         cfg.find_ddg_base = ddg_base.to_string();
         cfg.find_base = sych_rs::config::DEFAULT_FIND_BASE.into();
-        // Боевая цепочка DDG(5+5 с) + Commons(8 с) + скачка(10 с) в дефолтные
+        cfg.find_sources = "ddg commons".into();
+        // Боевая цепочка DDG(4+4 с) + Commons(6 с) + скачка(8 с) в дефолтные
         // 10 с не влезает — живой прогон с запасом (docs/06 советует >=25).
         cfg.skill_exec_timeout = 45;
     })
@@ -2009,4 +2307,83 @@ async fn live_net_find_finds_kot_and_delivers_photo_to_admin() {
     .await
     .expect("фото обязано доставиться в ЛС админа");
     println!("доставлено ровно одно медиа в ЛС {admin}: метка message_id={marker}, id файла — в info-логе «message_id=…» выше");
+}
+
+/// Один прогон боевой цепочки ROTATION (полный список источников, без
+/// сужения): Ok — находка (источник по stdout навыка, имя, байты); Err —
+/// причина для повтора (транзитная живость источников/сети, замер
+/// 23.12.2026). В ЛС ничего не уходит — конвейер доходит до MockTg.
+async fn live_chain_attempt(tag: &str) -> Result<(String, String, Vec<u8>), String> {
+    let llm = MockLlm::new(&[("answer", &["Держи, любуйся."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned(tag, llm.clone(), tg.clone(), |cfg| {
+        // Боевой список ddg openverse bing commons; цепочка четырёх
+        // источников со скачкой в дефолтные 10 с не влезает (docs/06).
+        cfg.skill_exec_timeout = 45;
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку лисы")).await;
+
+    let sec = exec_section_of(&llm);
+    let media = tg.media();
+    let outcome = if media.is_empty() {
+        let line = sec.lines().find(|l| l.contains("ничего не нашлось")).unwrap_or("");
+        if !line.is_empty() {
+            Err(format!("пустая выдача цепочки: {line}"))
+        } else {
+            Err(format!("медиа нет и честной строки нет; хвост: {:?}", sec.chars().rev().take(160).collect::<String>()))
+        }
+    } else {
+        assert_eq!(media.len(), 1, "net-find обязан приложить ровно один файл: {media:?}");
+        assert_eq!(media[0].kind, MediaKind::Photo, "картинка обязана ехать фотоаттачем");
+        let src = if sec.contains("взял с DDG") {
+            "DDG"
+        } else if sec.contains("взял с Openverse") {
+            "Openverse"
+        } else if sec.contains("взял с Bing") {
+            "Bing"
+        } else if sec.contains("взял с Викисклад") {
+            "Commons"
+        } else {
+            panic!("в отчёте навыка нет «взял с …» приехавшего файла: {sec}");
+        };
+        Ok((src.to_string(), media[0].name.clone().unwrap_or_default(), media[0].bytes.clone()))
+    };
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+    outcome
+}
+
+/// Живая приёмка цепочки ROTATION (тип live_net_find_chain): «сыч найди
+/// картинку лисы» полным боевым списком ddg→openverse→bing→commons со
+/// стартовой раскачкой; приёмка — файл с магиком картинки, в протокол
+/// уходят фактический источник и размер. В ЛС НЕ отправляем: доставка
+/// крыта прежним прогоном (message_id=122), не спамим. Прогон:
+/// ```text
+/// cargo test --test integration -- --ignored live_net_find_chain --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "боевая сеть, без отправки в ЛС: cargo test --test integration -- --ignored live_net_find_chain --nocapture"]
+async fn live_net_find_chain_fox_reports_source_and_bytes() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let mut last = String::from("ни одной попытки не случилось");
+    for attempt in 1..=3 {
+        match live_chain_attempt("live-nd-chain").await {
+            Ok((src, name, bytes)) => {
+                let mime = live_photo_mime(&bytes).expect("байты обязаны читаться как картинка (магик attach)");
+                println!("[live-цепочка] лиса, попытка {attempt}: источник={src} файл={name} mime={mime} размер={} байт", bytes.len());
+                assert!(!bytes.is_empty(), "пустой файл — не находка");
+                assert!(matches!(src.as_str(), "DDG" | "Openverse" | "Bing" | "Commons"), "неизвестный источник: {src}");
+                return;
+            }
+            Err(reason) => {
+                println!("[live-цепочка] попытка {attempt}: {reason} — повтор через 3 с");
+                last = reason;
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    }
+    panic!("[live-цепочка] за 3 прогона ни один источник не принёс файл; последняя причина: {last}");
 }

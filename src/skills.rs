@@ -554,8 +554,9 @@ async fn run_blocks(
 /// env — только PATH/HOME (env_clear: секреты .env в команды не текут) плюс
 /// песочница контракта ATTACH: SYCH_OUT_DIR (каталог вывода, создаётся) и
 /// SYCH_INBOX_FILE (свежий входящий файл, если есть у хода). Для сетевых
-/// навыков — SYCH_QUERY (сырой текст сообщения, без интерполяции) и базы
-/// поиска SYCH_DDG_BASE/SYCH_FIND_BASE: навык читает их ногами, секреты
+/// навыков — SYCH_QUERY (сырой текст сообщения, без интерполяции), базы
+/// поиска SYCH_DDG_BASE/SYCH_FIND_BASE и цепочка источников
+/// SYCH_FIND_SOURCES/SYCH_FIND_STUB: навык читает их ногами, секреты
 /// бота по-прежнему не видны.
 async fn run_one(
     cfg: &Config,
@@ -586,7 +587,9 @@ async fn run_one(
     // раскрываются — интерполяции нет); базы — из Config, не из боевого .env.
     cmd.env("SYCH_QUERY", query)
         .env("SYCH_DDG_BASE", &cfg.find_ddg_base)
-        .env("SYCH_FIND_BASE", &cfg.find_base);
+        .env("SYCH_FIND_BASE", &cfg.find_base)
+        .env("SYCH_FIND_SOURCES", &cfg.find_sources)
+        .env("SYCH_FIND_STUB", &cfg.find_stub);
     // media-out: навык пишет исходящие файлы в SYCH_OUT_DIR (он же allowlist-
     // корень attach); относительные пути бессмысленны — cwd тут не cwd бота,
     // поэтому отдаём канонический абсолютный путь.
@@ -1636,6 +1639,33 @@ mod tests {
         // Пустое сообщение — пустая переменная, не ошибка и не мусор из env.
         let out = run_blocks(&cfg, &sk, 10, None, "").await;
         assert_eq!(out[0].stdout, "[][http://127.0.0.1:9][http://127.0.0.1:9/api.php]");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Цепочка источников net-find доезжает до навыка: список SYCH_FIND_SOURCES
+    /// и тестовая заглушка SYCH_FIND_STUB уходят в env из Config, а не из
+    /// боевого .env (env_clear цел, наружу — только целевые переменные).
+    #[tokio::test]
+    async fn exec_env_carries_find_chain_and_stub() {
+        let root = tmp_dir("exchain");
+        let mut cfg = cfg_for(&root, true);
+        cfg.find_sources = "bing,commons".into();
+        cfg.find_stub = "http://127.0.0.1:9".into();
+        write_skill(
+            &root,
+            "chainecho",
+            &exec_skill_md(
+                "chainecho",
+                "```bash\nprintf '[%s][%s]' \"$SYCH_FIND_SOURCES\" \"$SYCH_FIND_STUB\"\n```",
+            ),
+        );
+        let sk = scan(&root).skills.remove(0);
+        let out = run_blocks(&cfg, &sk, 10, None, "сыч найди картинку бобра").await;
+        assert_eq!(out[0].stdout, "[bing,commons][http://127.0.0.1:9]");
+        // Незанятый stub — пустая строка, а не мусор из окружения процесса.
+        cfg.find_stub = String::new();
+        let out = run_blocks(&cfg, &sk, 10, None, "сыч найди картинку бобра").await;
+        assert_eq!(out[0].stdout, "[bing,commons][]");
         std::fs::remove_dir_all(&root).ok();
     }
 
