@@ -11,6 +11,12 @@ use chrono_tz::Tz;
 /// только AAAA, IPv6-маршрута на хосте нет — без пина запросы весят.
 pub const DEFAULT_IP_PINS: &str = "api.telegram.org=149.154.167.220;ru.wikipedia.org=185.15.59.224";
 
+/// База DDG для навыка «net-find» (страница за vqd-токеном + картинки i.js).
+pub const DEFAULT_FIND_DDG_BASE: &str = "https://duckduckgo.com";
+
+/// База MediaWiki-API Викисклада — каталожный фолбэк навыка «net-find».
+pub const DEFAULT_FIND_BASE: &str = "https://commons.wikimedia.org/w/api.php";
+
 /// Уровень `reasoning_effort` для LLM-вызовов (протокол §1b/В.3: "none" обнуляет reasoning).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
@@ -123,6 +129,13 @@ pub struct Config {
     pub search_ddg_base: String,
     /// База ru.wikipedia.org для REST-summary фолбэка (§7.2).
     pub search_wiki_base: String,
+    // ---- Навык «net-find» (поиск картинки/файла в интернете, docs/06 §6.8) ----
+    /// База DDG для навыка net-find: страница за vqd-токеном (`GET <base>/?q=`)
+    /// и картинки (`GET <base>/i.js`); пусто — навык пропускает DDG-ветку.
+    pub find_ddg_base: String,
+    /// База MediaWiki-API Викисклада — каталожная ветка навыка net-find
+    /// (generator=search + imageinfo), фолбэк после DDG.
+    pub find_base: String,
     /// Рефлекс делать на каждом N-м ответе (защита бюджета, риск §13.8); 1 = каждый.
     pub reflex_every: u64,
     /// Имя systemd-юнита для /restart (M3); вне systemd команда честно отказывает.
@@ -274,6 +287,12 @@ impl Config {
             search_wiki_base: get_opt_str("SYCH_SEARCH_WIKI_BASE", "https://ru.wikipedia.org")
                 .trim_end_matches('/')
                 .to_string(),
+            // net-find: DDG-first с Commons-фолбэком; оба knob'а переопределяются
+            // на локальную заглушку в интеграционных тестах.
+            find_ddg_base: get_opt_str("SYCH_DDG_BASE", DEFAULT_FIND_DDG_BASE)
+                .trim_end_matches('/')
+                .to_string(),
+            find_base: get_opt_str("SYCH_FIND_BASE", DEFAULT_FIND_BASE),
             reflex_every: get_parsed("SYCH_REFLEX_EVERY", 1u64, ">=1")?.max(1),
             systemd_unit: get_opt_str("SYCH_SYSTEMD_UNIT", "sych-rs"),
             restart_cmd: get_opt_str("SYCH_RESTART_CMD", ""),
@@ -329,6 +348,10 @@ impl Config {
             cbr_url: "https://www.cbr.ru/scripts/XML_daily.asp".into(),
             search_ddg_base: "https://html.duckduckgo.com/html".into(),
             search_wiki_base: "https://ru.wikipedia.org".into(),
+            // Дефолты net-find — боевые базы: интеграционные тесты net-find
+            // подставляют локальные заглушки явно, остальные их не дёргают.
+            find_ddg_base: DEFAULT_FIND_DDG_BASE.into(),
+            find_base: DEFAULT_FIND_BASE.into(),
             reflex_every: 1,
             systemd_unit: "sych-rs-test".into(),
             restart_cmd: String::new(),

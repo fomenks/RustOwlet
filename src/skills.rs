@@ -534,16 +534,18 @@ fn cut_str(s: &str, max: usize) -> String {
 
 /// Исполнить bash-блоки навыка (только exec:true), по совпадению триггера —
 /// там же, где рендерится блок «=== НАВЫКИ ===». `inbox` — путь свежего
-/// входящего файла (SYCH_INBOX_FILE), если он есть у этого хода.
+/// входящего файла (SYCH_INBOX_FILE), если он есть у этого хода. `query` —
+/// текст сообщения, по которому матчится навык: уходит в env как SYCH_QUERY.
 async fn run_blocks(
     cfg: &Config,
     sk: &Skill,
     timeout_secs: u64,
     inbox: Option<&Path>,
+    query: &str,
 ) -> Vec<ExecOut> {
     let mut out = Vec::new();
     for block in bash_blocks(&sk.body) {
-        out.push(run_one(cfg, sk, &block, timeout_secs, inbox).await);
+        out.push(run_one(cfg, sk, &block, timeout_secs, inbox, query).await);
     }
     out
 }
@@ -551,13 +553,17 @@ async fn run_blocks(
 /// /bin/bash -c с kill_on_drop и таймаутом; cwd — корень каталога навыков,
 /// env — только PATH/HOME (env_clear: секреты .env в команды не текут) плюс
 /// песочница контракта ATTACH: SYCH_OUT_DIR (каталог вывода, создаётся) и
-/// SYCH_INBOX_FILE (свежий входящий файл, если есть у хода).
+/// SYCH_INBOX_FILE (свежий входящий файл, если есть у хода). Для сетевых
+/// навыков — SYCH_QUERY (сырой текст сообщения, без интерполяции) и базы
+/// поиска SYCH_DDG_BASE/SYCH_FIND_BASE: навык читает их ногами, секреты
+/// бота по-прежнему не видны.
 async fn run_one(
     cfg: &Config,
     sk: &Skill,
     block: &str,
     timeout_secs: u64,
     inbox: Option<&Path>,
+    query: &str,
 ) -> ExecOut {
     let first_line: String =
         block.lines().next().unwrap_or("").trim().chars().take(120).collect();
@@ -575,6 +581,12 @@ async fn run_one(
         .env_clear()
         .env("PATH", EXEC_PATH)
         .env("HOME", std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    // net-find и прочие сетевые навыки: запрос пользователя — сырой текст,
+    // bash раскроет его только внутри кавычек (переменные в значении не
+    // раскрываются — интерполяции нет); базы — из Config, не из боевого .env.
+    cmd.env("SYCH_QUERY", query)
+        .env("SYCH_DDG_BASE", &cfg.find_ddg_base)
+        .env("SYCH_FIND_BASE", &cfg.find_base);
     // media-out: навык пишет исходящие файлы в SYCH_OUT_DIR (он же allowlist-
     // корень attach); относительные пути бессмысленны — cwd тут не cwd бота,
     // поэтому отдаём канонический абсолютный путь.
@@ -638,6 +650,7 @@ async fn exec_section(
     sk: &Skill,
     k: &Skills,
     inbox: Option<&Path>,
+    query: &str,
 ) -> (String, ExecAttach) {
     if !sk.exec || bash_blocks(&sk.body).is_empty() {
         return (String::new(), ExecAttach::default());
@@ -649,7 +662,7 @@ async fn exec_section(
         }
         return (String::new(), ExecAttach::default());
     }
-    let results = run_blocks(cfg, sk, cfg.skill_exec_timeout, inbox).await;
+    let results = run_blocks(cfg, sk, cfg.skill_exec_timeout, inbox, query).await;
     let roots = if cfg.media_out { attach::media_roots(cfg) } else { Vec::new() };
     // Стоп-лист файлов БД — страховка на случай кривых SYCH_MEDIA_OUT_DIRS.
     let forbidden = if cfg.media_out { attach::db_files(cfg) } else { Vec::new() };
@@ -700,12 +713,13 @@ async fn injected_bodies(
     hits: &[&Skill],
     k: &Skills,
     inbox: Option<&Path>,
+    query: &str,
 ) -> (String, ExecAttach) {
     let mut out = String::new();
     let mut acc = ExecAttach::default();
     let mut budget = MAX_INJECT_BYTES;
     for sk in hits {
-        let (exec, att) = exec_section(cfg, sk, k, inbox).await;
+        let (exec, att) = exec_section(cfg, sk, k, inbox, query).await;
         let need = skill_content_bytes(sk, k) + exec.len();
         if need <= budget {
             push_full(&mut out, sk, k);
@@ -736,7 +750,8 @@ async fn injected_bodies(
 /// Блок «=== НАВЫКИ ===» для main_chat. Пусто (или не видно ничего) — пустой
 /// Injection: блока в промпте не будет. Совпадений нет — только индекс.
 /// Совпавшие exec-навыки исполняются здесь же (до сборки ответа); путь
-/// входящего файла (`inbox`) показывается в блоке и уходит навыкам в env.
+/// входящего файла (`inbox`) показывается в блоке и уходит навыкам в env,
+/// текст сообщения (`text`, он же критерий `matched`) — в SYCH_QUERY.
 pub async fn injection_block(
     cfg: &Config,
     k: &Skills,
@@ -758,7 +773,7 @@ pub async fn injection_block(
     if hits.is_empty() {
         out.push_str(&index_lines(&visible, k));
     } else {
-        let (bodies, att) = injected_bodies(cfg, &hits, k, inbox).await;
+        let (bodies, att) = injected_bodies(cfg, &hits, k, inbox, text).await;
         out.push_str(&bodies);
         acc = att;
     }
@@ -1366,10 +1381,10 @@ mod tests {
         cfg.skill_exec_timeout = 1;
         let sk = scan(&root).skills.remove(0);
         let started = std::time::Instant::now();
-        let out = run_blocks(&cfg, &sk, cfg.skill_exec_timeout, None).await;
+        let out = run_blocks(&cfg, &sk, cfg.skill_exec_timeout, None, "").await;
         assert!(out[0].timed_out && out[0].exit.is_none());
         assert!(started.elapsed().as_secs() < 2, "убит по таймауту, не досидел до sleep 2");
-        let (sec, _) = exec_section(&cfg, &sk, &ks(), None).await;
+        let (sec, _) = exec_section(&cfg, &sk, &ks(), None, "").await;
         assert!(sec.contains("(таймаут 1 с)"));
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1379,7 +1394,7 @@ mod tests {
         let root = tmp_dir("excap");
         write_skill(&root, "big", &exec_skill_md("big", "```bash\nyes abcdefgh | head -c 9000\n```"));
         let sk = scan(&root).skills.remove(0);
-        let out = run_blocks(&cfg_for(&root, true), &sk, 10, None).await;
+        let out = run_blocks(&cfg_for(&root, true), &sk, 10, None, "").await;
         assert_eq!(out[0].exit, Some(0));
         assert!(out[0].stdout.len() <= EXEC_STDOUT_CAP, "stdout урезан до 4 KiB");
         assert!(!out[0].stdout.is_empty());
@@ -1397,7 +1412,7 @@ mod tests {
             &exec_skill_md("env", "```bash\nprintf '[%s] %s' \"${CARGO_MANIFEST_DIR:-пусто}\" \"$PATH\"\n```"),
         );
         let sk = scan(&root).skills.remove(0);
-        let out = run_blocks(&cfg_for(&root, true), &sk, 10, None).await;
+        let out = run_blocks(&cfg_for(&root, true), &sk, 10, None, "").await;
         let line = out[0].stdout.trim();
         assert!(line.starts_with("[пусто] "), "маркерная переменная не протекла: {line}");
         assert!(line.ends_with(&format!(" {EXEC_PATH}")), "PATH минимальный: {line}");
@@ -1455,7 +1470,7 @@ mod tests {
             ),
         );
         let sk = scan(&root).skills.remove(0);
-        let out = run_blocks(&cfg, &sk, 10, None).await;
+        let out = run_blocks(&cfg, &sk, 10, None, "").await;
         let first_line = out[0].stdout.lines().next().unwrap_or("").trim().to_string();
         assert!(first_line.starts_with('/'), "SYCH_OUT_DIR обязан быть абсолютным: {first_line}");
         assert!(first_line.ends_with("media-out"), "{first_line}");
@@ -1478,12 +1493,12 @@ mod tests {
         std::fs::create_dir_all(root.join("inbox/777")).unwrap();
         let inbox_file = root.join("inbox/777/5-документ.pdf");
         std::fs::write(&inbox_file, b"%PDF-1.4").unwrap();
-        let out = run_blocks(&cfg, &sk, 10, Some(&inbox_file)).await;
+        let out = run_blocks(&cfg, &sk, 10, Some(&inbox_file), "").await;
         assert_eq!(out[0].stdout, format!("[{}]", inbox_file.display()));
         // Файла нет (или хода без медиа) — переменная пустая, не несуществующий путь.
-        let out = run_blocks(&cfg, &sk, 10, Some(&root.join("inbox/777/нету.bin"))).await;
+        let out = run_blocks(&cfg, &sk, 10, Some(&root.join("inbox/777/нету.bin")), "").await;
         assert_eq!(out[0].stdout, "[]");
-        let out = run_blocks(&cfg, &sk, 10, None).await;
+        let out = run_blocks(&cfg, &sk, 10, None, "").await;
         assert_eq!(out[0].stdout, "[]");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1589,5 +1604,70 @@ mod tests {
         let inj = injection_block(&cfg, &ks(), &scan(&root), "привет", false, None).await;
         assert!(!inj.block.contains("📥"));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---------- net-find: env навыка (SYCH_QUERY/базы) и узость триггера ----------
+
+    /// Контур net-find: навык получает сырой текст сообщения (SYCH_QUERY —
+    /// дословно, `$` внутри не интерполируется) и базы поиска из Config, а не
+    /// из боевого .env.
+    #[tokio::test]
+    async fn exec_env_carries_raw_query_and_find_bases() {
+        let root = tmp_dir("exquery");
+        let mut cfg = cfg_for(&root, true);
+        cfg.find_ddg_base = "http://127.0.0.1:9".into();
+        cfg.find_base = "http://127.0.0.1:9/api.php".into();
+        write_skill(
+            &root,
+            "qecho",
+            &exec_skill_md(
+                "qecho",
+                "```bash\nprintf '[%s][%s][%s]' \"$SYCH_QUERY\" \"$SYCH_DDG_BASE\" \"$SYCH_FIND_BASE\"\n```",
+            ),
+        );
+        let sk = scan(&root).skills.remove(0);
+        // «$HOME» внутри запроса обязан дойти дословно: bash не раскрывает
+        // переменные из значений других переменных — интерполяции нет.
+        let out = run_blocks(&cfg, &sk, 10, None, "сыч найди картинку кота $HOME").await;
+        assert_eq!(
+            out[0].stdout,
+            "[сыч найди картинку кота $HOME][http://127.0.0.1:9][http://127.0.0.1:9/api.php]"
+        );
+        // Пустое сообщение — пустая переменная, не ошибка и не мусор из env.
+        let out = run_blocks(&cfg, &sk, 10, None, "").await;
+        assert_eq!(out[0].stdout, "[][http://127.0.0.1:9][http://127.0.0.1:9/api.php]");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Боевой каталог: net-find грузится (регулярка живая, exec:true) и триггер
+    /// узкий — ловит «найди картинку кота» и не лезет в «найди ошибку в коде».
+    #[test]
+    fn net_find_repo_skill_is_exec_and_triggers_narrowly() {
+        let snap = scan(Path::new("skills"));
+        let sk = snap
+            .skills
+            .iter()
+            .find(|s| s.name == "net-find")
+            .expect("навык net-find лежит в каталоге репо и грузится");
+        assert!(sk.exec, "net-find — исполняющий навык");
+        let re = sk.re.as_ref().expect("триггер скомпилирован при скане");
+        for hit in [
+            "найди картинку кота",
+            "сыч покажи фото заката",
+            "пришли pdf отчёт",
+            "скинь документ по реставрации",
+            "НаЙди Фотографию бобра",
+        ] {
+            assert!(re.is_match(hit).unwrap_or(false), "триггер обязан ловить «{hit}»");
+        }
+        for miss in [
+            "найди ошибку в коде",
+            "покажи как дела",
+            "пришли всем привет",
+            "расскажи про Викисклад",
+            "скинь что нибудь",
+        ] {
+            assert!(!re.is_match(miss).unwrap_or(true), "триггер не должен ловить «{miss}»");
+        }
     }
 }

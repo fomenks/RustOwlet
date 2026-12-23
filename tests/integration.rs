@@ -286,6 +286,10 @@ fn test_config(path: PathBuf, p_prob: f64) -> Config {
         cbr_url: "https://www.cbr.ru/scripts/XML_daily.asp".into(),
         search_ddg_base: "https://html.duckduckgo.com/html".into(),
         search_wiki_base: "https://ru.wikipedia.org".into(),
+        // Базы net-find: боевые дефолты; сценарии net-find подставляют
+        // локальную заглушку явно (офлайн-контур, сеть в тестах не нужна).
+        find_ddg_base: sych_rs::config::DEFAULT_FIND_DDG_BASE.into(),
+        find_base: sych_rs::config::DEFAULT_FIND_BASE.into(),
         reflex_every: 1,
         systemd_unit: "sych-rs-it".into(),
         restart_cmd: String::new(),
@@ -1356,6 +1360,17 @@ fn doc_msg(message_id: i64, text: &str, file_id: &str, name: &str, mime: &str, s
 /// одной временной песочнице — allowlist-корни attach это `inbox/` и
 /// `media-out/`, сама база вне корней и под стоп-листом `attach::db_files`.
 async fn mk_ctx_data(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> (Arc<Ctx>, PathBuf) {
+    mk_ctx_data_tuned(tag, llm, tg, |_| {}).await
+}
+
+/// Тот же data-конвейер, но с подстройкой Config перед сборкой Ctx
+/// (сценарии net-find меняют базы поиска на локальную заглушку).
+async fn mk_ctx_data_tuned(
+    tag: &str,
+    llm: Arc<MockLlm>,
+    tg: Arc<MockTg>,
+    tune: impl FnOnce(&mut Config),
+) -> (Arc<Ctx>, PathBuf) {
     let data = std::env::temp_dir().join(format!("sych-it-data-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::fs::create_dir_all(&data).unwrap();
@@ -1364,6 +1379,7 @@ async fn mk_ctx_data(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> (Arc<Ctx>
     let store = Store::open(&path, chrono_tz::Europe::Moscow).await.expect("временная БД");
     let mut cfg = test_config(path, 0.0);
     cfg.skills_path = data.join("skills");
+    tune(&mut cfg);
     let ctx = Arc::new(Ctx {
         cfg: Arc::new(cfg),
         store,
@@ -1572,7 +1588,6 @@ printf 'готово [[ATTACH:%s]]\n' "$SYCH_OUT_DIR/parsed.pdf"
 ```
 "#,
     );
-
     pipeline::process_message(
         ctx.clone(),
         doc_msg(9, "сыч разбери pdf", "d9", "tiny.pdf", "application/pdf", pdf.len() as u64),
@@ -1605,6 +1620,199 @@ printf 'готово [[ATTACH:%s]]\n' "$SYCH_OUT_DIR/parsed.pdf"
     assert_eq!(media[0].bytes, pdf, "разобранный файл доехал байт в байт");
     assert_eq!(media[0].caption.as_deref(), Some("Распознал, держи разбор."));
     assert_eq!(media[0].reply_to, Some(9));
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+// ---------- Навык net-find: картинка из интернета через весь конвейер ----------
+//
+// Заглушка — локальный HTTP-сервер вместо боевых баз (паттерн spawn_stub из
+// search.rs, но тела бинарные: отдаёт PNG). Сеть в офлайн-контуре не нужна:
+// DDG-страница с vqd, i.js с прямым URL картинки, каталожный JSON Commons и
+// сами байты — всё из одной заглушки.
+
+/// Режимы заглушки: ddg_ok — DDG живёт; ddg_500 — i.js отвечает 500 (проверка
+/// фолбэка на Commons); dead — умирает всё (честное «ничего не нашлось»).
+fn spawn_net_stub(mode: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let req_out = requests.clone();
+    let png = fixture("red_circle.png");
+    let base = addr.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            req_out.lock().unwrap().push(path.clone());
+            let p = path.split('?').next().unwrap_or("/").to_string();
+            // Ответы — как у боевых источников: vqd в кавычках на странице,
+            // i.js с пробелом после «:» (толерантность grep), Commons —
+            // компактный JSON с «url» (upload.wikimedia.org здесь — заглушка).
+            let (code, body): (u16, Vec<u8>) = match mode {
+                "dead" => (500, "заглушка мертва".as_bytes().to_vec()),
+                "ddg_500" if p == "/i.js" => (500, "i.js лёг".as_bytes().to_vec()),
+                "ddg_ok" | "ddg_500" if path.starts_with("/?") => {
+                    (200, br#"vqd="4-42-4242""#.to_vec())
+                }
+                "ddg_ok" if p == "/i.js" => (
+                    200,
+                    format!("{{\"results\": [{{\"image\": \"http://{base}/ddg/kot-ddg.png\"}}]}}").into_bytes(),
+                ),
+                _ if p == "/w/api.php" => (
+                    200,
+                    format!(
+                        "{{\"continue\":{{\"gsroffset\":4}},\"query\":{{\"pages\":{{\"9\":{{\"title\":\"File:Kot.png\",\"imageinfo\":[{{\"descriptionurl\":\"http://{base}/wiki/File:Kot.png\",\"url\":\"http://{base}/wikipedia/commons/thumb/7/7d/kot.png/1280px-kot.png?utm_source=stub\",\"mime\":\"image/png\"}}]}}}}}}}}"
+                    )
+                    .into_bytes(),
+                ),
+                _ if p.ends_with(".png") => (200, png.clone()),
+                _ => (500, "заглушка не знает такого пути".as_bytes().to_vec()),
+            };
+            let head = format!(
+                "HTTP/1.1 {code} St\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+    (addr, requests)
+}
+
+/// Боевой SKILL.md net-find из каталога репо — тест гоняет artifact, а не копию.
+fn plant_net_find(dir: &std::path::Path) {
+    let md = std::fs::read_to_string("skills/utility/net-find/SKILL.md")
+        .expect("боевой skills/utility/net-find/SKILL.md лежит в репо");
+    plant_skill(dir, "utility/net-find", &md);
+}
+
+/// Приёмка net-find (DDG-ветка): «сыч найди картинку кота» → навык вычищает
+/// запрос из SYCH_QUERY, берёт vqd + i.js, качает файл с прямой ссылки —
+/// MockTg получает OutMedia::Photo с байтами PNG, в чате чистый текст,
+/// Commons не дёргался вообще.
+#[tokio::test]
+async fn net_find_ddg_attaches_photo_from_stub() {
+    let (addr, paths) = spawn_net_stub("ddg_ok");
+    let llm = MockLlm::new(&[("answer", &["Держи кота."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-ddg", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_ddg_base = format!("http://{addr}");
+        cfg.find_base = format!("http://{addr}/w/api.php");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч найди картинку кота в интернете")).await;
+
+    // Чат: чистый текст + фото с байтами фикстуры, caption — текст ответа.
+    assert_eq!(tg.texts(), vec!["Держи кота."], "{:?}", tg.texts());
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "аттач обязан дойти: {media:?}");
+    assert_eq!(media[0].kind, MediaKind::Photo);
+    assert_eq!(media[0].name.as_deref(), Some("kot-ddg.png"));
+    assert_eq!(media[0].bytes, fixture("red_circle.png"), "байты PNG доехали целыми");
+    assert_eq!(media[0].caption.as_deref(), Some("Держи кота."));
+    // Промпт: секция выполнения с очищенным запросом (SYCH_QUERY + sed), маркеры вырезаны.
+    let asked = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться");
+    assert!(asked.user.contains("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ==="), "секция выполнения в промпте");
+    let sec = asked.user.split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===").nth(1).unwrap();
+    assert!(sec.contains("по запросу «кота»"), "sed вычистил запрос из SYCH_QUERY: {sec}");
+    assert!(sec.contains("взял с DDG"), "отчёт указывает живой источник: {sec}");
+    assert!(!sec.contains("[[ATTACH"), "маркер обязан быть вырезан: {sec}");
+    // Маршрут: DDG дёрнут, Commons — ни ногой.
+    let seen = paths.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.starts_with("/?q=")), "страница за vqd: {seen:?}");
+    assert!(seen.iter().any(|p| p.starts_with("/i.js?")), "i.js за картинкой: {seen:?}");
+    assert!(!seen.iter().any(|p| p.starts_with("/w/api.php")), "при живом DDG Commons не трогаем: {seen:?}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Ветка фолбэка (тест на DDG 500): i.js умер — тот же конвейер уезжает на
+/// Commons, файл всё равно прикладывается, в отчёте — «Викисклад».
+#[tokio::test]
+async fn net_find_falls_back_to_commons_when_ddg_500() {
+    let (addr, paths) = spawn_net_stub("ddg_500");
+    let llm = MockLlm::new(&[("answer", &["Вот закат, держи."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-fb", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_ddg_base = format!("http://{addr}");
+        cfg.find_base = format!("http://{addr}/w/api.php");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч покажи фото заката")).await;
+
+    assert_eq!(tg.texts(), vec!["Вот закат, держи."], "{:?}", tg.texts());
+    let media = tg.media();
+    assert_eq!(media.len(), 1, "фолбэк обязан донести файл: {media:?}");
+    assert_eq!(media[0].kind, MediaKind::Photo);
+    assert_eq!(media[0].name.as_deref(), Some("1280px-kot.png"));
+    assert_eq!(media[0].bytes, fixture("red_circle.png"));
+    let sec = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться")
+        .user
+        .split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===")
+        .nth(1)
+        .expect("секция выполнения")
+        .to_string();
+    assert!(sec.contains("взял с Викисклад"), "фолбэк-источник в отчёте: {sec}");
+    assert!(!sec.contains("[[ATTACH"), "маркер вырезан: {sec}");
+    let seen = paths.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.starts_with("/i.js?")), "DDG попробовали: {seen:?}");
+    assert!(seen.iter().any(|p| p.starts_with("/w/api.php")), "после 500 — Commons: {seen:?}");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Обе базы мертвы: навык печатает «ничего не нашлось», exit 0; в чат идёт
+/// честный ответ модели, медиа нет, маркеры не протекают.
+#[tokio::test]
+async fn net_find_honest_message_when_all_sources_dead() {
+    let (addr, _paths) = spawn_net_stub("dead");
+    let llm = MockLlm::new(&[("answer", &["Не нашёл ничего, братан. Уточни, что за файл."])]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data_tuned("netfind-dead", llm.clone(), tg.clone(), |cfg| {
+        cfg.find_ddg_base = format!("http://{addr}");
+        cfg.find_base = format!("http://{addr}/w/api.php");
+    })
+    .await;
+    plant_net_find(&data.join("skills"));
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч пришли pdf про реформу")).await;
+
+    assert_eq!(
+        tg.texts(),
+        vec!["Не нашёл ничего, братан. Уточни, что за файл."],
+        "честный ответ, без отказных строк и маркеров"
+    );
+    assert!(tg.media().is_empty(), "при пустой выдаче медиа не бывает");
+    let sec = llm
+        .asked_requests()
+        .into_iter()
+        .find(|r| r.role == Role::Answer)
+        .expect("answer обязан состояться")
+        .user
+        .split("=== РЕЗУЛЬТАТЫ ВЫПОЛНЕНИЯ ===")
+        .nth(1)
+        .expect("секция выполнения")
+        .to_string();
+    assert!(sec.contains("ничего не нашлось по запросу «реформу»"), "честная строка навыка: {sec}");
+    assert!(sec.contains("(выход 0)"), "навык не роняет ход: {sec}");
     ctx.store.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }
