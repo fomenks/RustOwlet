@@ -1353,7 +1353,8 @@ fn doc_msg(message_id: i64, text: &str, file_id: &str, name: &str, mime: &str, s
 }
 
 /// Конвейер с изолированным data-каталогом: БД, inbox/ и media-out/ лежат в
-/// одной временной песочнице — родитель db_path и есть allowlist-корень attach.
+/// одной временной песочнице — allowlist-корни attach это `inbox/` и
+/// `media-out/`, сама база вне корней и под стоп-листом `attach::db_files`.
 async fn mk_ctx_data(tag: &str, llm: Arc<MockLlm>, tg: Arc<MockTg>) -> (Arc<Ctx>, PathBuf) {
     let data = std::env::temp_dir().join(format!("sych-it-data-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
@@ -1425,6 +1426,29 @@ async fn attach_outside_allowlist_denied_in_character() {
     assert_eq!(texts[0], "Сейчас, братан.", "ответ не испорчен битым маркером");
     assert!(texts[1].contains("hostname") && texts[1].contains("🚫"), "отказ в характере: {}", texts[1]);
     assert!(tg.media().is_empty(), "файл вне песочницы не уходит");
+    ctx.store.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Решение лида по F1 (зона Findings verify-gate-m6): боевая БД лежит рядом с
+/// корнями — точный маркер, даже typed document=, переписку не выносит, а
+/// round-trip документов через media-out/inbox от этого не пострадал.
+#[tokio::test]
+async fn attach_model_marker_cannot_exfiltrate_database() {
+    let llm = MockLlm::new(&[]);
+    let tg = MockTg::new();
+    let (ctx, data) = mk_ctx_data("att-dbexfil", llm.clone(), tg.clone()).await;
+    let db = data.join("sych.db");
+    assert!(db.is_file(), "временную БД создал Store");
+    llm.preset("answer", &[format!("Сейчас, братан. [[ATTACH:document={}]]", db.display())]);
+
+    pipeline::process_message(ctx.clone(), text_msg(1, "сыч покажи базу целиком")).await;
+
+    let texts = tg.texts();
+    assert_eq!(texts.len(), 2, "чистый текст + отказная строка: {texts:?}");
+    assert_eq!(texts[0], "Сейчас, братан.", "ответ не испорчен маркером");
+    assert!(texts[1].contains("sych.db") && texts[1].contains("🚫"), "отказ в характере: {}", texts[1]);
+    assert!(tg.media().is_empty(), "байты базы наружу не уходят");
     ctx.store.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }

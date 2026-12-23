@@ -151,8 +151,8 @@ pub struct Config {
     pub media_out: bool,
     /// Лимит размера не-фото исходящего медиа, МБ. Потолок 50 МБ — верх Bot API.
     pub media_out_max_mb: u32,
-    /// Доп. allowlist-корни исходящего медиа через `;` (сверх skills-каталога
-    /// и data-каталога).
+    /// Доп. allowlist-корни исходящего медиа через `;` (сверх skills-каталога,
+    /// `data/inbox` и `data/media-out`).
     pub media_out_dirs: String,
     /// TTL временных файлов media-out/inbox, часы; чистка на старте и почасово.
     pub media_tmp_ttl_hours: u64,

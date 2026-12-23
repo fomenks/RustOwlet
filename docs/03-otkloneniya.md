@@ -469,6 +469,15 @@ ASCII-полей (`CharCode`, `Nominal`, `Value`) — раздувать §2.2. 
 съедать реплику. Маркеры вырезаются даже при `SYCH_MEDIA_OUT=false` — в ленту,
 историю и промпт литерал `[[ATTACH:` не течёт никогда.
 
+**Allowlist-корни сужены, БД — в стоп-листе (решение лида по M6/F1).** Родитель
+db_path корнем не является: только каталог навыков, `data/inbox`, `data/media-out`
+и `SYCH_MEDIA_OUT_DIRS`; сверх того `attach::db_files` (канонический cfg.db_path и
+sqlite-сайдкары `-wal`/`-shm`/`-journal`) отбивается даже внутри корней — иначе
+prompt-инъекция вытаскивала всю переписку маркером `[[ATTACH:data/sych.db]]`
+(путь data-каталога утекает в промпт через 📥-строку и `echo $SYCH_OUT_DIR`).
+Регрессия — юнит `attach::db_and_sidecars_never_attach` и интеграционный
+`attach_model_marker_cannot_exfiltrate_database`.
+
 **Магик-байты — свой детектор.**png/jpeg/gif/webp/ogg-opus/mp3/wav/mp4-ftyp/
 pdf/zip нюхаются по сигнатурам (~40 строк, `attach::sniff_magic`): тянуть
 крейт-детектор ради десяти префиксов — раздувать §2.2. Побочная политика:

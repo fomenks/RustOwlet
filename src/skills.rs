@@ -651,6 +651,8 @@ async fn exec_section(
     }
     let results = run_blocks(cfg, sk, cfg.skill_exec_timeout, inbox).await;
     let roots = if cfg.media_out { attach::media_roots(cfg) } else { Vec::new() };
+    // Стоп-лист файлов БД — страховка на случай кривых SYCH_MEDIA_OUT_DIRS.
+    let forbidden = if cfg.media_out { attach::db_files(cfg) } else { Vec::new() };
     let limits = attach::MediaLimits::from_cfg(cfg);
     let mut s = k.exec_header.clone();
     let mut acc = ExecAttach::default();
@@ -665,7 +667,7 @@ async fn exec_section(
         }
         if !r.stdout.is_empty() {
             let clean = if cfg.media_out {
-                let ex = attach::extract(&r.stdout, &roots, limits);
+                let ex = attach::extract(&r.stdout, &roots, &forbidden, limits);
                 attach::cap_add(&mut acc.media, &mut acc.rejected, ex.media);
                 acc.rejected.extend(ex.rejected);
                 ex.text

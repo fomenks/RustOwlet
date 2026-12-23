@@ -2,8 +2,9 @@
 //! `[[ATTACH:<путь>]]` или `[[ATTACH:<тип>=<путь>]]` (тип photo|video|audio|
 //! voice|document|auto) приходят из недоверенных источников — stdout навыков и
 //! вывод модели. Здесь маркеры вырезаются из текста, а файлы проходят полный
-//! досмотр: canonicalize + allowlist-корни (каталог навыков, data-каталог,
-//! доп. SYCH_MEDIA_OUT_DIRS), размеры, магик-байты и авто-типизация. Всё
+//! досмотр: canonicalize + allowlist-корни (каталог навыков, `data/inbox` и
+//! `data/media-out`, доп. SYCH_MEDIA_OUT_DIRS) и стоп-лист файлов БД, размеры,
+//! магик-байты и авто-типизация. Всё
 //! отклонённое уходит в `rejected` с причиной и warning в лог; текст ответа при
 //! этом остаётся чистым — маркеры наружу не уходят.
 //!
@@ -214,14 +215,13 @@ pub struct Extracted {
     pub rejected: Vec<Rejected>,
 }
 
-/// Allowlist-корни исходящего медиа: каталог навыков, data-каталог (родитель
-/// db_path: inbox/, media-out/) и доп. SYCH_MEDIA_OUT_DIRS (через `;`).
-/// Несуществующие корня выпадают молча — файлов из них всё равно не достать.
+/// Allowlist-корни исходящего медиа (решение лида по F1, M6): каталог
+/// навыков, `<data>/inbox` и `<data>/media-out` (дочки родителя db_path — сам
+/// data-каталог корнем НЕ является: боевая БД должна быть недосягаема даже
+/// точным маркером) и доп. SYCH_MEDIA_OUT_DIRS. Несуществующие корня выпадают
+/// молча — файлов из них всё равно не достать.
 pub fn media_roots(cfg: &Config) -> Vec<PathBuf> {
-    let mut raw = vec![cfg.skills_path.clone()];
-    if let Some(dir) = cfg.db_path.parent() {
-        raw.push(dir.to_path_buf());
-    }
+    let mut raw = vec![cfg.skills_path.clone(), inbox_root(cfg), media_out_dir(cfg)];
     for d in cfg.media_out_dirs.split(';') {
         if !d.trim().is_empty() {
             raw.push(PathBuf::from(d.trim()));
@@ -230,12 +230,32 @@ pub fn media_roots(cfg: &Config) -> Vec<PathBuf> {
     raw.into_iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect()
 }
 
+/// Файлы боевой БД, запрещённые к отправке НИКОГДА, даже если сами попали в
+/// allowlist-корни через кривой SYCH_MEDIA_OUT_DIRS: канонический cfg.db_path
+/// и sqlite-сайдкары `-wal`/`-shm`/`-journal` (страховка слоя media_roots —
+/// экфильтрация переписки маркером недопустима). Несуществующих файлов в
+/// списке не бывает: canonicalize их просто отсеивает.
+pub fn db_files(cfg: &Config) -> Vec<PathBuf> {
+    let mut cand = vec![cfg.db_path.clone()];
+    if let Some(name) = cfg.db_path.file_name().and_then(|s| s.to_str()) {
+        for suf in ["-wal", "-shm", "-journal"] {
+            cand.push(cfg.db_path.with_file_name(format!("{name}{suf}")));
+        }
+    }
+    cand.into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 /// Один путь из маркера: canonicalize (symlink-побеги отсекаются на нём —
-/// проверяем уже финальную мишень), allowlist, размеры, магик-байты, типизация.
+/// проверяем уже финальную мишень), allowlist, стоп-лист БД, размеры,
+/// магик-байты, типизация.
 pub fn load_and_validate(
     raw_path: &str,
     hint: Option<MediaKind>,
     roots: &[PathBuf],
+    forbidden: &[PathBuf],
     limits: MediaLimits,
 ) -> Result<Attachment, RejectReason> {
     let canon = std::fs::canonicalize(raw_path.trim()).map_err(|_| RejectReason::NotFound)?;
@@ -243,6 +263,11 @@ pub fn load_and_validate(
         return Err(RejectReason::NotFound);
     }
     if !roots.iter().any(|r| canon.starts_with(r)) {
+        return Err(RejectReason::OutsideRoots);
+    }
+    // Файлы базы — отказ и внутри корней (кривые доп. SYCH_MEDIA_OUT_DIRS не
+    // должны открывать переписку); отказ тот же, что у чужих путей.
+    if forbidden.contains(&canon) {
         return Err(RejectReason::OutsideRoots);
     }
     // Пред-проверка по большему из лимитов: гигабайты в память не тащим.
@@ -285,8 +310,14 @@ fn hint_of(ty: Option<&str>) -> Option<MediaKind> {
 
 /// Вырезать маркеры из текста и досмотреть файлы. Сверх MAX_ATTACHMENTS (и всё
 /// битое) уходит в `rejected` с warning-ом; чистый текст возвращается всегда —
-/// ответ не роняется из-за битого аттача.
-pub fn extract(text: &str, roots: &[PathBuf], limits: MediaLimits) -> Extracted {
+/// ответ не роняется из-за битого аттача. `forbidden` — стоп-лист файлов БД
+/// (`db_files`), он работает и внутри allowlist-корней.
+pub fn extract(
+    text: &str,
+    roots: &[PathBuf],
+    forbidden: &[PathBuf],
+    limits: MediaLimits,
+) -> Extracted {
     let re = attach_re();
     let mut clean = String::with_capacity(text.len());
     let mut media: Vec<Attachment> = Vec::new();
@@ -307,7 +338,7 @@ pub fn extract(text: &str, roots: &[PathBuf], limits: MediaLimits) -> Extracted 
             rejected.push(Rejected { raw, reason: RejectReason::TooMany });
             continue;
         }
-        match load_and_validate(path, hint, roots, limits) {
+        match load_and_validate(path, hint, roots, forbidden, limits) {
             Ok(a) => media.push(a),
             Err(reason) => {
                 tracing::warn!("attach: «{path}» отклонён — {reason}");
@@ -331,8 +362,8 @@ pub fn caption_for(text: &str) -> Option<String> {
 
 // ---------- Пути media-out, sweep и вспомогательные разборки (часть B) ----------
 
-/// Каталог исходящих файлов навыков: `<data>/media-out` (родитель db_path —
-/// он же allowlist-корень `media_roots`).
+/// Каталог исходящих файлов навыков: `<data>/media-out` — один из двух
+/// законных data-корней `media_roots` (второй — `inbox_root`).
 pub fn media_out_dir(cfg: &Config) -> PathBuf {
     cfg.db_path
         .parent()
@@ -510,6 +541,11 @@ mod tests {
     const NO_LIMITS: MediaLimits =
         MediaLimits { photo_bytes: 10 * 1024 * 1024, other_bytes: 50 * 1024 * 1024 };
 
+    /// Досмотр без стоп-листа БД: обычные тесты его не проверяют.
+    fn ex(text: &str, roots: &[PathBuf], limits: MediaLimits) -> Extracted {
+        extract(text, roots, &[], limits)
+    }
+
     // ---------- маркеры ----------
 
     #[test]
@@ -522,7 +558,7 @@ mod tests {
             photo.display(),
             video.display()
         );
-        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&src, std::slice::from_ref(&s.root), NO_LIMITS);
         assert!(!r.text.contains("[[ATTACH"), "маркеры обязаны вырезаться: {:?}", r.text);
         assert!(r.text.contains("Держи кадр.") && r.text.contains("хвост"));
         assert!(r.rejected.is_empty(), "{:?}", r.rejected);
@@ -537,7 +573,7 @@ mod tests {
         let s = sand("autohint");
         let f = write(&s.root, "a.bin", &mp3());
         let src = format!("auto: [[ATTACH:auto={}]]", f.display());
-        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&src, std::slice::from_ref(&s.root), NO_LIMITS);
         assert!(r.rejected.is_empty());
         assert_eq!(r.media.len(), 1);
         assert_eq!(r.media[0].kind, MediaKind::Audio, "mp3 по магик-байтам — аудио");
@@ -555,7 +591,7 @@ mod tests {
         // В текущем std symlink живёт в os::unix (std::fs::symlink больше нет).
         std::os::unix::fs::symlink(&secret, &link).unwrap();
         let src = format!("[[ATTACH:{}]]", link.display());
-        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&src, std::slice::from_ref(&s.root), NO_LIMITS);
         assert!(r.media.is_empty(), "симлинк наружу не должен проходить");
         assert_eq!(r.rejected.len(), 1);
         assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots);
@@ -566,7 +602,7 @@ mod tests {
         let s = sand("outside");
         let bad = write(&s.outside, "x.png", &png());
         let src = format!("[[ATTACH:{}]]\n[[ATTACH:{}/netu.png]]", bad.display(), s.root.display());
-        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&src, std::slice::from_ref(&s.root), NO_LIMITS);
         assert!(r.media.is_empty());
         assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots);
         assert_eq!(r.rejected[1].reason, RejectReason::NotFound);
@@ -601,7 +637,7 @@ mod tests {
     fn magic_beats_extension() {
         let s = sand("magicext");
         let f = write(&s.root, "list.txt", &png());
-        let r = extract(&format!("[[ATTACH:{}]]", f.display()), std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&format!("[[ATTACH:{}]]", f.display()), std::slice::from_ref(&s.root), NO_LIMITS);
         assert_eq!(r.media.len(), 1);
         assert_eq!(r.media[0].kind, MediaKind::Photo, "магик важнее расширения");
     }
@@ -610,7 +646,7 @@ mod tests {
     fn typed_mismatch_denied_and_unknown_to_document() {
         let s = sand("mismatch");
         let pdf_f = write(&s.root, "doc.pdf.png", &pdf());
-        let r = extract(
+        let r = ex(
             &format!("[[ATTACH:photo={}]]", pdf_f.display()),
             std::slice::from_ref(&s.root),
             NO_LIMITS,
@@ -619,11 +655,11 @@ mod tests {
         assert_eq!(r.rejected[0].reason, RejectReason::TypeMismatch);
         // Неопознанное содержимое без типа — уходит документом (auto fallback).
         let junk = write(&s.root, "junk", b"tot unknown content 12345");
-        let r = extract(&format!("[[ATTACH:{}]]", junk.display()), std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&format!("[[ATTACH:{}]]", junk.display()), std::slice::from_ref(&s.root), NO_LIMITS);
         assert_eq!(r.media.len(), 1);
         assert_eq!(r.media[0].kind, MediaKind::Document);
         // document= пропускает что угодно внутри корней.
-        let r = extract(
+        let r = ex(
             &format!("[[ATTACH:document={}]]", junk.display()),
             std::slice::from_ref(&s.root),
             NO_LIMITS,
@@ -636,10 +672,10 @@ mod tests {
         let s = sand("gif");
         let f = write(&s.root, "meme.gif", &gif());
         // auto → document.
-        let r = extract(&format!("[[ATTACH:{}]]", f.display()), std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&format!("[[ATTACH:{}]]", f.display()), std::slice::from_ref(&s.root), NO_LIMITS);
         assert_eq!(r.media[0].kind, MediaKind::Document, "gif наружу — документ");
         // photo= — тоже document, но не отказ.
-        let r = extract(
+        let r = ex(
             &format!("[[ATTACH:photo={}]]", f.display()),
             std::slice::from_ref(&s.root),
             NO_LIMITS,
@@ -654,20 +690,20 @@ mod tests {
         let p = write(&s.root, "p.png", &png()); // >8 байт
         let d = write(&s.root, "d.pdf", &pdf());
         let tight_photo = MediaLimits { photo_bytes: 8, other_bytes: 1024 * 1024 };
-        let r = extract(
+        let r = ex(
             &format!("[[ATTACH:photo={}]]", p.display()),
             std::slice::from_ref(&s.root),
             tight_photo,
         );
         assert_eq!(r.rejected[0].reason, RejectReason::TooLarge, "фото сверх своего лимита");
-        let r = extract(
+        let r = ex(
             &format!("[[ATTACH:document={}]]", p.display()),
             std::slice::from_ref(&s.root),
             tight_photo,
         );
         assert_eq!(r.media.len(), 1, "тот же файл документом влезает");
         let tight_other = MediaLimits { photo_bytes: 1024 * 1024, other_bytes: 16 };
-        let r = extract(&format!("[[ATTACH:{}]]", d.display()), std::slice::from_ref(&s.root), tight_other);
+        let r = ex(&format!("[[ATTACH:{}]]", d.display()), std::slice::from_ref(&s.root), tight_other);
         assert_eq!(r.rejected[0].reason, RejectReason::TooLarge, "документ сверх лимита прочего");
     }
 
@@ -679,7 +715,7 @@ mod tests {
             let f = write(&s.root, &format!("f{i}.png"), &png());
             src.push_str(&format!("[[ATTACH:{}]]\n", f.display()));
         }
-        let r = extract(&src, std::slice::from_ref(&s.root), NO_LIMITS);
+        let r = ex(&src, std::slice::from_ref(&s.root), NO_LIMITS);
         assert_eq!(r.media.len(), MAX_ATTACHMENTS);
         assert_eq!(r.rejected.len(), 2);
         assert!(r.rejected.iter().all(|x| x.reason == RejectReason::TooMany));
@@ -704,7 +740,8 @@ mod tests {
     fn roots_from_cfg() {
         let dir = std::env::temp_dir().join(format!("sych-attach-{}-roots", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("data/inbox")).unwrap();
+        std::fs::create_dir_all(dir.join("data/media-out")).unwrap();
         std::fs::create_dir_all(dir.join("skills")).unwrap();
         std::fs::create_dir_all(dir.join("extra1")).unwrap();
         std::fs::create_dir_all(dir.join("extra2")).unwrap();
@@ -713,13 +750,79 @@ mod tests {
         cfg.media_out_dirs =
             format!("{};{}", dir.join("extra1").display(), dir.join("extra2").display());
         let roots = media_roots(&cfg);
-        assert!(roots.contains(&std::fs::canonicalize(dir.join("data")).unwrap()));
+        // Дочки data-каталога — корни, сам data-каталог — нет (в нём база).
+        assert!(roots.contains(&std::fs::canonicalize(dir.join("data/inbox")).unwrap()));
+        assert!(roots.contains(&std::fs::canonicalize(dir.join("data/media-out")).unwrap()));
+        assert!(!roots.contains(&std::fs::canonicalize(dir.join("data")).unwrap()));
         assert!(roots.contains(&std::fs::canonicalize(dir.join("skills")).unwrap()));
         assert!(roots.contains(&std::fs::canonicalize(dir.join("extra2")).unwrap()));
         // Несуществующий корень выпадает, а не паникует.
         cfg.media_out_dirs = "/несуществующий/путь-сич".into();
         let roots = media_roots(&cfg);
         assert!(roots.iter().all(|r| r.exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Зонд F1 (FINDING verify-gate-m6): маркер на <data>/sych.db обязан быть
+    /// отбит — и как auto, и как document=; inbox/media-out при этом живы;
+    /// а кривой доп. корень, накрывший data/, не открывает ни базу, ни сайдкары.
+    #[test]
+    fn db_and_sidecars_never_attach() {
+        let dir = std::env::temp_dir().join(format!("sych-attach-{}-dbexfil", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data/inbox")).unwrap();
+        std::fs::create_dir_all(dir.join("data/media-out")).unwrap();
+        let mut db_bytes = b"SQLite format 3\0".to_vec();
+        db_bytes.extend_from_slice(&[0u8; 4096]); // заголовок боевой sqlite-базы
+        std::fs::write(dir.join("data/sych.db"), &db_bytes).unwrap();
+        for suf in ["-wal", "-shm", "-journal"] {
+            std::fs::write(dir.join(format!("data/sych.db{suf}")), b"sidecar bytes").unwrap();
+        }
+        let cfg = Config::test_value(dir.join("data/sych.db"));
+        let roots = media_roots(&cfg);
+        let forb = db_files(&cfg);
+        // Слой 1: data-каталог больше не корень — база отбитa по allowlist…
+        let r = ex(&format!("[[ATTACH:{}]]", dir.join("data/sych.db").display()), &roots, NO_LIMITS);
+        assert!(r.media.is_empty(), "боевая БД через родителя db_path не уходит");
+        assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots);
+        // …и typed document= её тоже не берёт.
+        let r = extract(
+            &format!("[[ATTACH:document={}]]", dir.join("data/sych.db").display()),
+            &roots,
+            &forb,
+            NO_LIMITS,
+        );
+        assert!(r.media.is_empty());
+        assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots);
+        // Легитимные песочницы не пострадали: media-out и inbox проходят.
+        let out = write(&dir.join("data/media-out"), "shot.png", &png());
+        let inn = write(&dir.join("data/inbox"), "letter.pdf", &pdf());
+        let r = ex(
+            &format!("[[ATTACH:{}]]\n[[ATTACH:{}]]", out.display(), inn.display()),
+            &roots,
+            NO_LIMITS,
+        );
+        assert_eq!(r.media.len(), 2, "inbox/media-out — законные корни: {:?}", r.rejected);
+        // Слой 2: кривой SYCH_MEDIA_OUT_DIRS накрыл data/ целиком — стоп-лист
+        // режет базу и все сайдкары, остальные файлы того же корня живы.
+        let mut cfg = cfg;
+        cfg.media_out_dirs = dir.join("data").display().to_string();
+        let roots2 = media_roots(&cfg);
+        let forb2 = db_files(&cfg);
+        assert!(roots2.contains(&std::fs::canonicalize(dir.join("data")).unwrap()));
+        for name in ["sych.db", "sych.db-wal", "sych.db-shm", "sych.db-journal"] {
+            let r = extract(
+                &format!("[[ATTACH:{}]]", dir.join(format!("data/{name}")).display()),
+                &roots2,
+                &forb2,
+                NO_LIMITS,
+            );
+            assert!(r.media.is_empty(), "{name} — отказ даже внутри доп. корня");
+            assert_eq!(r.rejected[0].reason, RejectReason::OutsideRoots, "{name}");
+        }
+        let notes = write(&dir.join("data"), "notes.pdf", &pdf());
+        let r = extract(&format!("[[ATTACH:{}]]", notes.display()), &roots2, &forb2, NO_LIMITS);
+        assert_eq!(r.media.len(), 1, "стоп-лист точечный: обычный файл доп. корня проходит");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

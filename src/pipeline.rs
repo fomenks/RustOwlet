@@ -890,6 +890,7 @@ fn split_attach(
     let ex = attach::extract(
         text,
         &attach::media_roots(&ctx.cfg),
+        &attach::db_files(&ctx.cfg),
         attach::MediaLimits::from_cfg(&ctx.cfg),
     );
     (ex.text, ex.media, ex.rejected)
