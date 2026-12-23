@@ -1201,9 +1201,14 @@ async fn handle_command(
             } else {
                 ctx.cfg.restart_cmd.clone()
             };
-            match systemd_restart(&cmd, &t.chat).await {
-                Ok(()) => reply(t.chat.restart_reloading.clone()).await,
-                Err(reason) => {
+            // Порядок «сначала слово, потом дело»: ack уходит ДО команды.
+            // Замер живьём 23.12.2026 (цикл 14:22:02): spawn systemctl даёт
+            // SIGTERM через ~1 мс, процесс мрёт через ~6 мс — reply,
+            // отправленный после await, в ЛС не долетал никогда:
+            // перезагрузка выглядела как молчание.
+            match restart_flow(&cmd, in_systemd(), &t.chat, &reply).await {
+                RestartFlow::Reloading => {}
+                RestartFlow::FailedAfterAck(reason) | RestartFlow::Refused(reason) => {
                     reply(format!("🤝 {reason}")).await;
                 }
             }
@@ -1235,17 +1240,50 @@ async fn handle_command(
     }
 }
 
-/// `/restart` (M3). Под systemd — команда перезапуска юнита; процесс убьёт и
-/// поднимет заново сам (Restart=always), поэтому ответ юзеру уходит «на выход».
-/// Вне systemd — честный отказ строкой, юзер видит причину, а не молчание.
+/// Результат ветки `/restart` — что сказать человеку после попытки.
+#[derive(Debug)]
+enum RestartFlow {
+    /// «Перезагружаюсь...» ушёл, команда запущена — процесс сейчас меняется.
+    Reloading,
+    /// Ack ушёл, но команда подвела (spawn/отказ systemctl) — причину
+    /// докладываем вторым сообщением.
+    FailedAfterAck(String),
+    /// Перезагрузку не обещали вовсе: вне systemd обещание было бы ложью —
+    /// сразу честная причина одним сообщением.
+    Refused(String),
+}
+
+/// `/restart` (M3): порядок «сначала слово, потом дело». Ack уходит в чат
+/// ДО запуска команды рестарта — spawn systemctl снимает процесс за
+/// миллисекунды, и ответ, отправленный ПОСЛЕ await команды, в ЛС не доходит
+/// (замер живьём 23.12.2026: SIGTERM ≈1 мс после spawn, смерть ≈6 мс).
+/// Вне systemd обещание не рассылаем — тот же вежливый отказ одной строкой,
+/// никакой паники и exec вслепую.
 ///
 /// Команда берётся из `SYCH_RESTART_CMD` целиком (словами через пробел) — иначе
 /// у немодерируемого пользователя `systemctl restart <системный юнит>` натыкается
 /// на polkit («Interactive authentication required»); для юнита в пользовательском
 /// режиме нужно `systemctl --user restart …`. По умолчанию —
-/// `systemctl restart <unit>.service`. Возвращает Err(причина) для отказной ветки.
-pub async fn systemd_restart(cmd: &str, c: &crate::texts::Chat) -> Result<(), String> {
-    run_restart(cmd, in_systemd(), c).await
+/// `systemctl restart <unit>.service`. Признак systemd приходит аргументом, а не
+/// читается из env внутри — чтобы порядок «ack → команда» было чем крыть тест.
+async fn restart_flow<F, Fut>(
+    cmd: &str,
+    under_systemd: bool,
+    c: &crate::texts::Chat,
+    ack: F,
+) -> RestartFlow
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if !under_systemd {
+        return RestartFlow::Refused(c.restart_no_systemd.clone());
+    }
+    ack(c.restart_reloading.clone()).await;
+    match run_restart(cmd, true, c).await {
+        Ok(()) => RestartFlow::Reloading,
+        Err(reason) => RestartFlow::FailedAfterAck(reason),
+    }
 }
 
 async fn run_restart(cmd: &str, under_systemd: bool, c: &crate::texts::Chat) -> Result<(), String> {
@@ -1395,5 +1433,111 @@ mod tests {
         assert!(err.contains("отказал") || err.contains("не стартовал"), "{err}");
         // Пустая команда — тоже отказ, а не паника.
         assert!(run_restart("   ", true, &chat()).await.is_err());
+    }
+
+    /// Песочница под тесты рестарт-потока: уникальный каталог в temp-dir,
+    /// без пробелов (команда рестарта режется словами через пробел).
+    fn restart_scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sych-restart-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("песочница");
+        dir
+    }
+
+    /// То, что конвейер обязан гарантировать живьём: ack «перезагружаюсь»
+    /// уходит ДО спавна команды. Команда здесь — скрипт, который при старте
+    /// смотрит, записан ли уже ack-файл; ack в тесте пишется с намеренной
+    /// задержкой, так что при обратной очерёдности (spawn раньше ответа)
+    /// скрипт гарантированно застаёт отсутствие файла и тест краснеет.
+    #[tokio::test]
+    async fn restart_flow_garantirovan_no_ack_uspevaet_do_spawna_komandy() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = restart_scratch("order");
+        let ack_file = dir.join("ack-sent");
+        let outcome = dir.join("outcome");
+        let script = dir.join("restart-cmd.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ -f \"{}\" ]; then echo with-ack > \"{}\"; else echo no-ack > \"{}\"; fi\n",
+                ack_file.display(),
+                outcome.display(),
+                outcome.display()
+            ),
+        )
+        .expect("скрипт");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("+x");
+
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flow = {
+            let (sent, ack_file) = (sent.clone(), ack_file.clone());
+            restart_flow(&script.display().to_string(), true, &chat(), move |text: String| {
+                let (sent, ack_file) = (sent.clone(), ack_file.clone());
+                async move {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::fs::write(&ack_file, "ack").expect("ack-файл");
+                    sent.lock().unwrap().push(text);
+                }
+            })
+            .await
+        };
+
+        assert!(matches!(flow, RestartFlow::Reloading), "{flow:?}");
+        assert_eq!(*sent.lock().unwrap(), vec![chat().restart_reloading.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&outcome).expect("вердикт скрипта").trim(),
+            "with-ack",
+            "команда рестарта обязана стартовать, только когда ack уже ушёл"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ack ушёл, а команда подвела (polkit, кривой бинарь) — человек видит
+    /// и обещание, и его опровержение; процесс при этом живёт дальше.
+    #[tokio::test]
+    async fn restart_flow_esli_komanda_podvela_prichinu_dokladyvaem_vtorym() {
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flow = {
+            let sent = sent.clone();
+            restart_flow("false", true, &chat(), move |text: String| {
+                let sent = sent.clone();
+                async move { sent.lock().unwrap().push(text) }
+            })
+            .await
+        };
+        match flow {
+            RestartFlow::FailedAfterAck(reason) => {
+                assert!(reason.contains("отказал") || reason.contains("не стартовал"), "{reason}");
+            }
+            other => panic!("ожидался отказ после ack, получил {other:?}"),
+        }
+        // Первым ушёл именно ack, вторым — уже причина (её шлёт вызывающий).
+        assert_eq!(*sent.lock().unwrap(), vec![chat().restart_reloading.clone()]);
+    }
+
+    /// Вне systemd обещание «перезагружаюсь» — ложь: ни ack, ни команды,
+    /// только честная причина (прежнее поведение M3 сохранено).
+    #[tokio::test]
+    async fn restart_flow_vne_systemd_ne_obeshchaet_perezagruzki() {
+        let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flow = {
+            let sent = sent.clone();
+            restart_flow("true", false, &chat(), move |text: String| {
+                let sent = sent.clone();
+                async move { sent.lock().unwrap().push(text) }
+            })
+            .await
+        };
+        match flow {
+            RestartFlow::Refused(reason) => assert!(reason.contains("не под systemd"), "{reason}"),
+            other => panic!("ожидался отказ без ack, получил {other:?}"),
+        }
+        assert!(sent.lock().unwrap().is_empty(), "обещание вне systemd недопустимо");
     }
 }
