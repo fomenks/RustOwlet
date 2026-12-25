@@ -1,6 +1,6 @@
 # Карта знаний: Telegram-бот «Сыч» (sych-bot)
 
-- **Репозиторий:** https://github.com/<owner>/sych-bot (клон: `/tmp/opencode/sych-bot`, HEAD `15810a4`)
+- **Репозиторий:** GitHub-предшественник `sych-bot` (URL обезличен владельцем; локальный клон: `/tmp/opencode/sych-bot`, HEAD `15810a4`)
 - **Что это:** Node.js (CommonJS, ≥18) Telegram-бот-«участник чата» на Google Gemini: персонажа-совы с сарказмом, памятью, досье на пользователей и репутацией.
 - **Проанализировано файлов:** 12 из 12 (перечень и разбор — раздел 2). Пустых/мёртвых: `src/utils/helpers.js` (0 строк, нигде не импортируется).
 - **Объём кода:** ~1904 строки JS в 6 файлах (без `package-lock.json`).
@@ -64,7 +64,7 @@ Slash-команды (`src/core/logic.js:320-368`):
 |---|---|---|---|
 | `package.json` | 22 | Манифест. `type: commonjs`, `main: bot.js` (**устарело — файла нет**), старт `node src/index.js`, тестов нет (`echo "Error: no test specified"`) | Зависимости: 5 шт. (раздел 10) |
 | `package-lock.json` | ~2600 | Лок версий: `@google/generative-ai@0.24.1`, `axios@1.13.2`, `dotenv@16.6.1`, `lodash.debounce@4.0.8`, `node-telegram-bot-api@0.66.0` (плюс транзитивные: @cypress/request и пр.) | — |
-| `README.md` | 116 | Пользовательская документация: фичи, установка (Node 18+, PM2), команды, структура. Расхождения с кодом: клон `Veta-one/sych-bot` (не owner), `node index.js` в корне, «TLDR короче на 15%» (код: 35%), список команд неполный | — |
+| `README.md` | 116 | Пользовательская документация: фичи, установка (Node 18+, PM2), команды, структура. Расхождения с кодом: клон `Veta-one/sych-bot` (не владельца), `node index.js` в корне, «TLDR короче на 15%» (код: 35%), список команд неполный | — |
 | `.env.example` | 4 | Шаблон: `TELEGRAM_BOT_TOKEN`, `ADMIN_USER_ID`, `GOOGLE_GEMINI_API_KEY`, `GOOGLE_GEMINI_API_KEY_2` | — |
 | `.gitignore` | 15 | `node_modules/`, `.env`, `data/`, `db.json`, `profiles.json`, `skipLeftData.json`, `instructions.json` | `skipLeftData.json` нигде в коде не используется — след истории |
 | `src/index.js` | 133 | **Точка входа.** Патчит `console.log/error` меткой времени `dd.mm.yy-HH:MM:SS` (`7-20`); создаёт бота (`polling: true`, `24`); инжектит бота в AI-сервис (`27-28`); **тикер напоминаний каждые 60 с** (`34-60`); обработчик `polling_error` (`63-66`); единый `bot.on('message')`: фильтр 2 мин → security-протокол → Хатико → `logic.processMessage` (`69-126`); по `SIGINT` — `storage.forceSave()` (`129-133`) | Единственный cron-подобный механизм |
@@ -311,7 +311,7 @@ getUpdates (long polling, node-telegram-bot-api)
 | — (console.log) | логи | **tracing** + tracing-subscriber | — |
 | — | JSON.parse «срез по скобкам» | `serde_json` + общий helper извлечения JSON-блока | тот же паттерн в 4 местах |
 | — (googleSearch grounding) | поиск | **DuckDuckGo**: HTML-endpoint `html.duckduckgo.com/html/?q=` или `lite.duckduckgo.com/lite` через reqwest (+ `scraper`/`select_scraper` для парсинга); готовых стабильных crate мало (например `ddg-search`) — **верифицировать перед выбором**; fallback — SearXNG-инстанс (JSON API) | раздел 11 |
-| — (Gemini STT) | транскрибация voice | **whisper-rs** (локально, RTX 3050 host workstation — хватит на whisper base/small) или audio-capable эндпоинт провайдера | ⚠️ решение команды |
+| — (Gemini STT) | транскрибация voice | **whisper-rs** (локально, RTX 3050 рабочей машины — хватит на whisper base/small) или audio-capable эндпоинт провайдера | ⚠️ решение команды |
 | — (exec pm2) | /restart | systemd (`kill -TERM` себе / `systemctl restart`) | — |
 | — | markdown→tg-форматирование | те же regex; для надёжности — разбор `pulldown-cmark` | сохранить raw-fallback |
 
@@ -337,7 +337,7 @@ getUpdates (long polling, node-telegram-bot-api)
 | Было (Gemini/Google) | Стало (Rust/qwen/DDG) |
 |---|---|
 | creative `gemini-2.5-flash` + fallback lite | **qwen3.8-flash-next** через OpenAI-совместимый `/v1/chat/completions` (async-openai с base_url из env). Двухуровневого «Lite» нет — вместо него exponential backoff + повтор |
-| logic `gemma-3-27b-it` | **та же qwen3.8-flash-next** с `temperature=0.2`, короткими промптами (YES/NO, JSON) — тот же эндпоинт, роль отдельно; опционально локальная мелкая модель на workstation для гейтов |
+| logic `gemma-3-27b-it` | **та же qwen3.8-flash-next** с `temperature=0.2`, короткими промптами (YES/NO, JSON) — тот же эндпоинт, роль отдельно; опционально локальная мелкая модель на рабочей машине для гейтов |
 | `systemInstruction` инстанса | message `{role:"system"}` в каждом запросе (OpenAI-style) |
 | `tools:[{googleSearch}]` + groundingMetadata | пайплайн «нужен поиск?» → **DuckDuckGo** (HTML/Lite) → top-N `{title, url, snippet}` текстом в user-часть → дописать «Нашел тут: …» ≤3 ссылками. Детект надобности — тем же логи-вызовом YES/NO (по правилам `prompts.js:24-31`) |
 | `{inlineData: {mimeType, data(base64)}}` | OpenAI content-parts: `image_url` с `data:<mime>;base64,` URL. **Видео** — проверить поддержку видео моделью/эндпоинтом; если нет — ffmpeg → ключевые кадры (≤N изображений) как контент; **аудио** — локальный whisper-rs → текст → дальше mainChat (поведение «транскрипт в чат» сохраняется) |
@@ -395,7 +395,7 @@ CREATE TABLE instructions(username TEXT PRIMARY KEY, text TEXT);  -- или вн
 
 1. **Regex-триггер с lookbehind** (`config.js:30`): crate `regex` не умеет lookbehind/lookahead → fancy-regex (медленнее) или ручной скан границ слова вокруг `сыч|sych` (рекомендую ручное — 15 строк, без зависимостей).
 2. **Видео в OpenAI-совместимом qwen-эндпоинте** — поддержка `video` content-part мало где есть; план Б (ffmpeg keyframes → N картинок) менять UX не должен, но качество ответа ниже Gemini-видео — заложить A/B.
-3. **STT для голосовых** — у qwen-эндпоинта может не быть audio; локальный whisper-rs на workstation (RTX 3050) реалистичен, но это новый вес/зависимость (cmake, модели ggml).
+3. **STT для голосовых** — у qwen-эндпоинта может не быть audio; локальный whisper-rs на рабочей машине (RTX 3050) реалистичен, но это новый вес/зависимость (cmake, модели ggml).
 4. **Поиск:** HTML-скрейпинг DDG — source-breaking changes и anti-bot (429/капча) → нужен кэш User-Agent, ретраи и fallback (lite-endpoint → SearXNG); в отличие от Gemini-grounding, латентность +1 round-trip на поиск.
 5. **Реакции** (`setMessageReaction`) — проверить поддержку в текущем teloxide; иначе raw Bot API вызов.
 6. **Скорость/стоимость:** Gemma снимала с творческой модели дешёвые решения; на одном qwen все гейты (YES/NO, реакции, рефлекс, напоминания) идут в ту же квоту — посчитать бюджет (у Сыча только рефлекс = каждый ответ +1 вызов).

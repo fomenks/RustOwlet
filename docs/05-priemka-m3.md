@@ -1,6 +1,6 @@
 # Приёмка M3: напоминания, фичи, реакции, security, /restart — чек-лист живой проверки
 
-Бот: `@test_bot`. База: `data/sych.db` (SQL — через `sqlite3 data/sych.db`).
+Бот: боевой инстанс (токен — в `.env`, личность бота не фиксируется). База: `data/sych.db` (SQL — через `sqlite3 data/sych.db`).
 Лог живого инстанса: `/tmp/opencode/m1-accept/bot.log`, PID: `/tmp/opencode/m1-accept/bot.pid`.
 Пункты, требующие человека, помечены 👤 — их не проверить автоматически.
 

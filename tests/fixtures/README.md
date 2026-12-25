@@ -11,11 +11,13 @@ PNG, MP4 (ftyp), MP3 (ID3), Ogg/Opus, PDF — то есть покрывают �
 
 ## Как перегенерировать
 
-Медиа — тем же ffmpeg-бинарником, что и в Cat-O-Gen (read-only прогон, без
-установки в систему), PDF — минимальные валидные байты с честным xref:
+Медиа — статичным ffmpeg-бинарником (например, imageio-ffmpeg из любого
+Python-venv — read-only прогон, без установки в систему), PDF — минимальные
+валидные байты с честным xref:
 
 ```sh
-FF=/path/to/Cat-O-Gen/.venv/lib/python3.12/site-packages/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9.0.2
+# путь к вашему ffmpeg-бинарнику:
+FF=/path/to/ffmpeg-linux-x86_64-v9.0.2
 
 # фото: красный круг 64×64 на белом (тот же сюжет, что в протоколе §1)
 "$FF" -f lavfi -i color=white:s=64x64 \

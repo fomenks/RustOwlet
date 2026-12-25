@@ -26,6 +26,7 @@ Documentation=file:///opt/sych-rs/docs/02-arhitektura.md
 
 [Service]
 Type=simple
+# Каталоги подставьте по своей установке (здесь — пример с /opt/sych-rs).
 WorkingDirectory=/opt/sych-rs
 # Секреты и настройки — в .env того же каталога; файл не должен быть мировым.
 EnvironmentFile=/opt/sych-rs/.env
